@@ -10,6 +10,7 @@ use skrifa::outline::{
 };
 use skrifa::prelude::{FontRef, LocationRef, MetadataProvider, Size as FontSize};
 use skrifa::raw::TableProvider;
+use skrifa::raw::tables::gasp::{Gasp, GaspRangeBehavior};
 use skrifa::raw::types::Tag as FontTableTag;
 use std::collections::HashMap;
 use thiserror::Error;
@@ -24,10 +25,14 @@ mod emf_mapping;
 mod emf_plus_driver_string;
 mod gdi_hinting;
 mod gdi_line;
+mod gdi_wide_pen;
 mod text_layer;
 mod wmf_system_font;
 
-pub use bitmap_picture::{MetafileBitmapPicture, extract_metafile_bitmap_picture_with_options};
+pub use bitmap_picture::{
+  MetafileBitmapPicture, extract_metafile_bitmap_picture_with_options,
+  extract_powerpoint_emf_bitmap_picture,
+};
 pub use gdi_hinting::GdiNaturalMetrics;
 pub use wmf_system_font::WmfSystemFontProfile;
 
@@ -204,6 +209,22 @@ pub struct MetafileImageBounds {
   pub pixels: [i32; 4],
 }
 
+impl MetafileImageBounds {
+  /// Destination endpoints for GDI+ DrawImage with the integer header as its source.
+  pub fn playback_size(self, canvas: [u32; 2]) -> [u32; 2] {
+    std::array::from_fn(|i| {
+      let source = self.source[i + 2];
+      let header = self.pixels[i + 2];
+      if header <= 0 || !source.is_finite() || source <= 0.0 {
+        return canvas[i].saturating_sub(1).max(1);
+      }
+      (f64::from(canvas[i]) * f64::from(source) / f64::from(header) - 1.0)
+        .ceil()
+        .clamp(1.0, f64::from(u32::MAX)) as u32
+    })
+  }
+}
+
 /// The external physical header supplied when a non-placeable WMF is played.
 ///
 /// `METAFILEPICT.xExt` and `yExt` are expressed in hundredths of a
@@ -234,6 +255,25 @@ pub struct WmfConversionProfile {
   /// Initial stock font of each DC, when that environment is known.
   /// `None` retains the standalone renderer's default font policy.
   pub initial_system_font: Option<WmfSystemFontProfile>,
+}
+
+impl WmfConversionProfile {
+  /// Placeable units used when a picture is imported at the display's physical resolution.
+  pub fn display_units_per_inch(self) -> u32 {
+    if self.device_millimeters[0] == 0 {
+      return 0;
+    }
+    (f64::from(self.device_pixels[0]) * 25.4 / f64::from(self.device_millimeters[0])).floor() as u32
+  }
+}
+
+/// Physical reference DC and assumed placeable units for imported WMF images.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WmfImageReference {
+  pub device_pixels: [u32; 2],
+  pub device_millimeters: [u32; 2],
+  /// Used only if neither a placeable nor an external physical header exists.
+  pub fallback_units_per_inch: u32,
 }
 
 /// Coordinate quantization used by a host that lifts EMF text into fixed output.
@@ -349,6 +389,9 @@ pub struct RenderOptions {
   /// retains direct WMF playback. The physical frame and final pixel endpoint
   /// also determine the imported text mapping, without resizing the surface.
   pub wmf_conversion_profile: Option<WmfConversionProfile>,
+  /// Map a converted WMF through its GDI+ integer image source rectangle.
+  /// When available, its frame supplies the geometry and font playback extents.
+  pub wmf_image_reference: Option<WmfImageReference>,
   /// Host policy for semantic EMF text extraction. Raster playback is unchanged.
   pub emf_text_advance_quantization: EmfTextAdvanceQuantization,
   /// Use Word's fixed-output pen conversion when extracting an EMF vector
@@ -416,14 +459,19 @@ impl From<String> for RenderError {
 
 pub type RenderResult<T> = std::result::Result<T, RenderError>;
 
+mod classic_path;
 mod vector;
 
 pub use vector::{
-  MetafilePictureLayer, MetafileVectorDraw, MetafileVectorDrawing, MetafileVectorFill,
-  MetafileVectorFillRule, MetafileVectorLineCap, MetafileVectorPoint, MetafileVectorPrefix,
-  MetafileVectorScene, extract_metafile_vector_drawing_with_options,
-  extract_metafile_vector_prefix_with_options, extract_metafile_vector_scene,
-  extract_metafile_vector_scene_with_options, extract_word_wmf_picture_layers,
+  MetafileFillOperation, MetafilePictureLayer, MetafileTextDrawing,
+  MetafileTextDrawing as WordWmfTextDrawing, MetafileTextPlacement,
+  MetafileTextPlacement as WmfTextPlacement, MetafileVectorDraw, MetafileVectorDrawing,
+  MetafileVectorFill, MetafileVectorFillRule, MetafileVectorLineCap, MetafileVectorPoint,
+  MetafileVectorPrefix, MetafileVectorScene, extract_metafile_fill_operations,
+  extract_metafile_vector_drawing_with_options, extract_metafile_vector_prefix_with_options,
+  extract_metafile_vector_scene, extract_metafile_vector_scene_with_options,
+  extract_powerpoint_emf_text_drawing, extract_powerpoint_text_drawing,
+  extract_word_wmf_picture_layers, extract_word_wmf_text_drawing,
 };
 
 pub fn decode_metafile_as_raster(
@@ -472,6 +520,7 @@ pub fn decode_wmf_as_gdi_raster_with_options(
     return Ok(None);
   }
   options.wmf_conversion_profile = None;
+  options.wmf_image_reference = None;
   let transparent = options.transparent_background;
   options.transparent_background = false;
   if !transparent {
@@ -584,6 +633,58 @@ pub fn metafile_text_frame_size(data: &[u8], content_type: Option<&str>) -> Opti
   Some([width.unsigned_abs(), height.unsigned_abs()])
 }
 
+/// Logical frame and realized viewport of a PowerPoint control preview.
+#[derive(Clone, Copy, Debug)]
+pub struct WmfControlFrame {
+  pub logical_size: [u32; 2],
+  pub form_size_pixels: [u32; 2],
+  pub viewport_scale: [f32; 2],
+}
+
+/// PowerPoint wraps an unframed control WMF in a placeable header using its
+/// first logical window and the reference display's integer units per inch.
+pub fn powerpoint_control_wmf_frame(
+  data: &[u8],
+  profile: WmfConversionProfile,
+) -> Option<WmfControlFrame> {
+  let metafile = WmfMetafileRef::from_bytes(data).ok()?;
+  if metafile.placeable_header.is_some() || profile.device_millimeters.contains(&0) {
+    return None;
+  }
+  let inch = profile.display_units_per_inch();
+  let (_, Some((w, h))) = wmf_record_window(&metafile) else {
+    return None;
+  };
+  if inch == 0 || w <= 0 || h <= 0 {
+    return None;
+  }
+  let frame = (
+    placeable_extent_mm100(w, inch),
+    placeable_extent_mm100(h, inch),
+  );
+  let axis = |extent: i32, physical: f32, i: usize| {
+    let pixels_per_mm100 =
+      f64::from(profile.device_pixels[i]) / (f64::from(profile.device_millimeters[i]) * 100.0);
+    let physical_pixels = f64::from(physical) * pixels_per_mm100;
+    if physical_pixels <= 0.0 {
+      return None;
+    }
+    let source_pixels = f64::from(extent) * 2540.0 * pixels_per_mm100 / f64::from(inch);
+    let form_size = (source_pixels.round() as u32).checked_add(1)?;
+    Some((
+      form_size,
+      (physical_pixels.round().max(1.0) / physical_pixels) as f32,
+    ))
+  };
+  let (width, sx) = axis(w, frame.0, 0)?;
+  let (height, sy) = axis(h, frame.1, 1)?;
+  Some(WmfControlFrame {
+    logical_size: [w as u32, h as u32],
+    form_size_pixels: [width, height],
+    viewport_scale: [sx, sy],
+  })
+}
+
 /// Relative scale from a placeable WMF's logical picture frame to the text
 /// viewport realized by SetWinMetaFileBits on the supplied reference DC.
 pub fn placeable_wmf_text_viewport_scale(
@@ -623,6 +724,14 @@ pub fn metafile_image_bounds(data: &[u8]) -> Option<MetafileImageBounds> {
     read_i32(data, EMF_MILLIMETERS_WIDTH_OFFSET).ok()?,
     read_i32(data, EMF_MILLIMETERS_HEIGHT_OFFSET).ok()?,
   ];
+  image_bounds_from_frame(frame, device, millimeters)
+}
+
+fn image_bounds_from_frame(
+  frame: [i32; 4],
+  device: [i32; 2],
+  millimeters: [i32; 2],
+) -> Option<MetafileImageBounds> {
   if device
     .into_iter()
     .chain(millimeters)
@@ -1112,7 +1221,7 @@ fn extract_wmf_bitmap_picture_with_options(
         {
           return None;
         }
-        state.restore();
+        state.restore(value.value);
       }
       WmfRecordData::SetWindowOrg(value) => {
         state.window_org_x = i32::from(value.x);
@@ -1840,6 +1949,21 @@ struct WmfTextFont {
   quality: u8,
 }
 
+// MS-WMF META_RESTOREDC uses one-based absolute or negative relative levels.
+// Restoring a level discards it and all newer saved device contexts.
+fn restore_wmf_saved_dc<T>(stack: &mut Vec<T>, level: i16) -> Option<T> {
+  let index = if level < 0 {
+    stack.len().checked_sub(usize::from(level.unsigned_abs()))?
+  } else {
+    usize::try_from(level).ok()?.checked_sub(1)?
+  };
+  if index >= stack.len() {
+    return None;
+  }
+  stack.truncate(index + 1);
+  stack.pop()
+}
+
 struct WmfTextState {
   conversion_canvas: Option<(f32, f32)>,
   natural_width: f32,
@@ -1992,8 +2116,8 @@ impl WmfTextState {
     });
   }
 
-  fn restore(&mut self) {
-    let Some(snapshot) = self.saved.pop() else {
+  fn restore(&mut self, level: i16) {
+    let Some(snapshot) = restore_wmf_saved_dc(&mut self.saved, level) else {
       return;
     };
     self.window_org_x = snapshot.window_org_x;
@@ -2029,6 +2153,26 @@ impl WmfTextState {
   fn scale_viewport(&mut self, value: crate::wmf::WmfScaleExtRecord) {
     self.viewport_ext_x = scale_wmf_extent(self.viewport_ext_x, value.x_num, value.x_denom);
     self.viewport_ext_y = scale_wmf_extent(self.viewport_ext_y, value.y_num, value.y_denom);
+  }
+
+  fn text_clip(&self, rect: crate::wmf::WmfRectObject) -> [f32; 4] {
+    let point = |x: i16, y: i16| {
+      let mapped_x = self.viewport_org_x as f32
+        + (i32::from(x) - self.window_org_x) as f32
+          * (self.viewport_ext_x as f32 / self.window_ext_x as f32);
+      let mapped_y = self.viewport_org_y as f32
+        + (i32::from(y) - self.window_org_y) as f32
+          * (self.viewport_ext_y as f32 / self.window_ext_y as f32);
+      let (x, y) = if self.round_device_coordinates {
+        (mapped_x.round(), mapped_y.round())
+      } else {
+        (mapped_x, mapped_y)
+      };
+      (x / self.natural_width, y / self.natural_height)
+    };
+    let (x0, y0) = point(rect.left, rect.top);
+    let (x1, y1) = point(rect.right, rect.bottom);
+    [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
   }
 
   fn text_run(
@@ -2126,8 +2270,8 @@ impl WmfTextState {
     let mapped_aligned_x = mapped_reference_x - alignment_shift as f32 * mapped_axis_x;
     let mapped_aligned_y = mapped_reference_y - alignment_shift as f32 * mapped_axis_y;
     let font = WmfTextFont {
-      width: 0,
-      height: self.current_font_height,
+      width: self.current_font_width,
+      height: self.current_font_raw_height,
       escapement: self.current_font_escapement,
       family: self.current_font_family.clone(),
       char_set: self.current_font_char_set,
@@ -2330,8 +2474,8 @@ impl WmfSolidRectState {
     });
   }
 
-  fn restore(&mut self) {
-    let Some(saved) = self.saved.pop() else {
+  fn restore(&mut self, level: i16) {
+    let Some(saved) = restore_wmf_saved_dc(&mut self.saved, level) else {
       return;
     };
     self.window_org_x = saved.window_org_x;
@@ -2438,7 +2582,7 @@ fn extract_wmf_solid_rects(
     match record {
       WmfRecordData::Eof(_) => break,
       WmfRecordData::SaveDc => state.save(),
-      WmfRecordData::RestoreDc(_) => state.restore(),
+      WmfRecordData::RestoreDc(level) => state.restore(level.value),
       WmfRecordData::SetWindowOrg(value) => {
         state.window_org_x = i32::from(value.x);
         state.window_org_y = i32::from(value.y);
@@ -2711,7 +2855,7 @@ fn extract_wmf_bitmap_layers(
     match record {
       WmfRecordData::Eof(_) => break,
       WmfRecordData::SaveDc => state.save(),
-      WmfRecordData::RestoreDc(_) => state.restore(),
+      WmfRecordData::RestoreDc(level) => state.restore(level.value),
       WmfRecordData::SetWindowOrg(value) => {
         state.window_org_x = i32::from(value.x);
         state.window_org_y = i32::from(value.y);
@@ -2858,7 +3002,7 @@ fn extract_wmf_text_runs(data: &[u8], options: RenderOptions) -> Vec<MetafileTex
     match record {
       WmfRecordData::Eof(_) => break,
       WmfRecordData::SaveDc => state.save(),
-      WmfRecordData::RestoreDc(_) => state.restore(),
+      WmfRecordData::RestoreDc(level) => state.restore(level.value),
       WmfRecordData::SetWindowOrg(value) => {
         state.window_org_x = i32::from(value.x);
         state.window_org_y = i32::from(value.y);
@@ -2901,7 +3045,8 @@ fn extract_wmf_text_runs(data: &[u8], options: RenderOptions) -> Vec<MetafileTex
         state.current_pos_y = i32::from(value.y);
       }
       WmfRecordData::CreateFontIndirect(value) => {
-        state.insert_object(Some(wmf_text_font(&value)));
+        let font = state.font_cache.select_wmf_font(&value, options);
+        state.insert_object(Some(font));
       }
       WmfRecordData::CreatePenIndirect(_)
       | WmfRecordData::CreateBrushIndirect(_)
@@ -2927,6 +3072,10 @@ fn extract_wmf_text_runs(data: &[u8], options: RenderOptions) -> Vec<MetafileTex
         let advances = (!value.dx.is_empty()).then_some(value.dx.as_slice());
         if let Some(mut run) = state.text_run(text, value.x, value.y, advances) {
           run.requires_raster_backdrop = requires_raster_backdrop;
+          run.clip = value
+            .rectangle
+            .filter(|_| value.options.contains(WmfExtTextOutOptions::CLIPPED))
+            .map(|rect| state.text_clip(rect));
           runs.push(run);
         }
       }
@@ -3153,6 +3302,8 @@ enum EmfPenWidthSpace {
   Device,
   /// Compatible WMF playback retains both mapped axes of the logical pen.
   DeviceEllipse { x: f32, y: f32 },
+  /// Device diameters of a LOGPEN replayed through a converted WMF.
+  ConvertedWmf { x: f32, y: f32 },
   /// A WMF logical-object width, mapped as an x-scalar when the object is
   /// created. [MS-WMF] 3.1.4.2 explicitly excludes the y-scalar.
   LogicalX,
@@ -3632,6 +3783,7 @@ struct EmfVectorState {
   fonts: std::collections::HashMap<u32, EmfFont>,
   current_brush: Option<EmfColor>,
   current_brush_is_solid: bool,
+  path_fill_rule: tiny_skia::FillRule,
   current_pen: Option<EmfPen>,
   current_font: Option<u32>,
   current_pos: EmfPoint,
@@ -3669,6 +3821,7 @@ struct EmfVectorSnapshot {
   emf_plus_page_scale: f32,
   current_brush: Option<EmfColor>,
   current_brush_is_solid: bool,
+  path_fill_rule: tiny_skia::FillRule,
   current_pen: Option<EmfPen>,
   current_font: Option<u32>,
   current_pos: EmfPoint,
@@ -3840,6 +3993,7 @@ struct RenderFontFace {
   font_data: fontique::Blob<u8>,
   face_index: u32,
   synthesis: FontSynthesis,
+  synthetic_bold: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -3906,37 +4060,36 @@ impl GdiGlyphFormat {
   fn is_lcd(self) -> bool {
     matches!(self, Self::Lcd | Self::LcdSymmetric)
   }
-}
 
-/// GDI's symmetric ClearType choice for a physical ppem. Version 1 gasp
-/// requests one-row sampling when symmetric grid fitting is enabled without
-/// symmetric smoothing. Missing/legacy tables retain the device default.
-/// Native uninstructed rectangle controls cover all sixteen version-1 flags.
-fn gdi_cleartype_symmetric_smoothing(gasp: Option<&[u8]>, ppem: u16) -> bool {
-  let Some(table) = gasp else {
-    return true;
-  };
-  let word = |offset: usize| -> Option<u16> {
-    Some(u16::from_be_bytes(
-      table.get(offset..offset + 2)?.try_into().ok()?,
-    ))
-  };
-  if word(0) != Some(1) {
-    return true;
-  }
-  let Some(count) = word(2) else {
-    return true;
-  };
-  for index in 0..usize::from(count) {
-    let offset = 4 + index * 4;
-    let Some(maximum) = word(offset) else {
-      return true;
-    };
-    if ppem <= maximum {
-      return word(offset + 2).is_none_or(|flags| flags & 0x000c != 0x0004);
+  fn for_font(self, gasp: Option<Gasp<'_>>, ppem: u16) -> Self {
+    let flags = gasp.as_ref().and_then(|gasp| {
+      gasp
+        .gasp_ranges()
+        .iter()
+        .find(|range| ppem <= range.range_max_ppem())
+        .map(|range| range.range_gasp_behavior())
+    });
+    match self {
+      Self::Grayscale
+        if flags.is_some_and(|flags| !flags.contains(GaspRangeBehavior::GASP_DOGRAY)) =>
+      {
+        Self::Monochrome
+      }
+      // Version 1 can request one-row ClearType. Legacy or missing tables
+      // retain symmetric sampling on a color device.
+      Self::Lcd
+        if gasp.is_some_and(|gasp| gasp.version() == 1)
+          && flags.is_some_and(|f| {
+            f.contains(GaspRangeBehavior::GASP_SYMMETRIC_GRIDFIT)
+              && !f.contains(GaspRangeBehavior::GASP_SYMMETRIC_SMOOTHING)
+          }) =>
+      {
+        Self::Lcd
+      }
+      Self::Lcd => Self::LcdSymmetric,
+      _ => self,
     }
   }
-  true
 }
 
 impl GdiTextSurface {
@@ -3995,7 +4148,51 @@ struct TextRenderRequest<'a> {
   surface: GdiTextSurface,
 }
 
+// Windows FontSubstitutes gives these legacy Latin names physical faces
+// independently of LOGFONT pitch. Keep the logical name in extracted text.
+fn latin_gdi_font_substitute(name: &str) -> Option<&'static str> {
+  [("Helvetica", "Arial"), ("Times", "Times New Roman")]
+    .into_iter()
+    .find_map(|(alias, physical)| name.eq_ignore_ascii_case(alias).then_some(physical))
+}
+
 impl RenderFontCache {
+  fn select_wmf_font(
+    &mut self,
+    value: &crate::wmf::WmfFontObject,
+    options: RenderOptions,
+  ) -> WmfTextFont {
+    use crate::wmf::{WmfCharacterSet, WmfFamilyFont, WmfPitchFont};
+
+    let mut font = wmf_text_font(value);
+    if options.wmf_conversion_profile.is_none() || font.char_set != WmfCharacterSet::Ansi.raw() {
+      return font;
+    }
+    let name = font.family.as_deref().unwrap_or_default();
+    if self.collection.family_id(name).is_some() || latin_gdi_font_substitute(name).is_some() {
+      return font;
+    }
+    // MS-WMF 2.2.1.2: PitchAndFamily guides the font mapper when the
+    // requested face is unavailable. A named installed face wins even if
+    // the pitch disagrees. Use the selected family for both GDI advances
+    // and exported text, including across SelectObject and RestoreDC.
+    let substitute = if name.eq_ignore_ascii_case("MS Shell Dlg") {
+      "Microsoft Sans Serif"
+    } else if name.eq_ignore_ascii_case("MS Shell Dlg 2") {
+      "Tahoma"
+    } else {
+      match (value.pitch_kind(), value.family_kind()) {
+        (Some(WmfPitchFont::Fixed), _) | (_, Some(WmfFamilyFont::Modern)) => "Courier New",
+        (_, Some(WmfFamilyFont::Roman)) => "Times New Roman",
+        _ => "Arial",
+      }
+    };
+    if self.collection.family_id(substitute).is_some() {
+      font.family = Some(substitute.into());
+    }
+    font
+  }
+
   fn logical_font_metrics(&mut self, font: &WmfTextFont) -> Option<(f32, f32, f32)> {
     let face_data = self.resolve_face(font)?;
     let face = FontRef::from_index(face_data.font_data.as_ref(), face_data.face_index).ok()?;
@@ -4148,11 +4345,7 @@ impl RenderFontCache {
     let hinting = self.hinting_instances.get(&key)?;
     let charmap = face.charmap();
     let metrics = face.glyph_metrics(FontSize::new(ppem), LocationRef::from(&location));
-    let synthetic_advance = if face_data.synthesis.embolden() && font.weight > 550 {
-      1.0
-    } else {
-      0.0
-    };
+    let synthetic_advance = f32::from(face_data.synthetic_bold);
     text
       .chars()
       .map(|ch| {
@@ -4199,6 +4392,9 @@ impl RenderFontCache {
       let mut families = Vec::with_capacity(2);
       if let Some(family) = key.family.as_deref() {
         families.push(QueryFamily::Named(family));
+        if let Some(substitute) = latin_gdi_font_substitute(family) {
+          families.push(QueryFamily::Named(substitute));
+        }
       }
       families.push(QueryFamily::Generic(GenericFamily::SansSerif));
       let weight = if key.weight == 0 {
@@ -4216,10 +4412,26 @@ impl RenderFontCache {
       query.set_attributes(FontAttributes::new(FontWidth::NORMAL, style, weight));
       let mut face = None;
       query.matches_with(|font| {
+        let synthetic_bold = key.weight > 550
+          && FontRef::from_index(font.blob.as_ref(), font.index)
+            .ok()
+            .is_some_and(|face| {
+              // A physical bold face and a variable weight axis already supply
+              // their own weight. Win32 simulates static faces below 550 even
+              // for requested weights 551..=600 (see win32u/create_gdi_font).
+              face.axes().get_by_tag(FontTableTag::new(b"wght")).is_none()
+                && face.os2().map_or(font.synthesis.embolden(), |os2| {
+                  os2.us_weight_class() < 550
+                    && !os2
+                      .fs_selection()
+                      .contains(skrifa::raw::tables::os2::SelectionFlags::BOLD)
+                })
+            });
         face = Some(RenderFontFace {
           font_data: font.blob.clone(),
           face_index: font.index,
           synthesis: font.synthesis,
+          synthetic_bold,
         });
         QueryStatus::Stop
       });
@@ -4322,17 +4534,10 @@ impl RenderFontCache {
     } else {
       (horizontal_ppem, vertical_ppem)
     };
-    let mut format = request.surface.glyph_format(request.font.quality);
-    if format.is_lcd()
-      && gdi_cleartype_symmetric_smoothing(
-        face
-          .table_data(FontTableTag::new(b"gasp"))
-          .map(|data| data.as_bytes()),
-        vertical_ppem.round().clamp(1.0, f32::from(u16::MAX)) as u16,
-      )
-    {
-      format = GdiGlyphFormat::LcdSymmetric;
-    }
+    let format = request.surface.glyph_format(request.font.quality).for_font(
+      face.gasp().ok(),
+      vertical_ppem.round().clamp(1.0, f32::from(u16::MAX)) as u16,
+    );
     let horizontal_device_ppem = gdi_realized_font_metric(horizontal_ppem).max(1.0);
     let horizontal_advance_scale = horizontal_device_ppem / vertical_ppem;
     // Hint at the physical font size, before the LCD sampling transform.
@@ -4415,6 +4620,8 @@ impl RenderFontCache {
       .ok()?;
       self.hinting_instances.insert(hinting_key.clone(), hinting);
     }
+    let orientation =
+      gdi_hinting::FontOrientation::from_device_rotation(request.rotation_degrees, vertical_ppem);
     let gdi_vertical = format
       .is_lcd()
       .then(|| {
@@ -4423,6 +4630,7 @@ impl RenderFontCache {
           vertical_ppem,
           format == GdiGlyphFormat::LcdSymmetric,
           request.font.quality != 6,
+          orientation,
         )
       })
       .flatten();
@@ -4434,18 +4642,21 @@ impl RenderFontCache {
           horizontal_outline_ppem,
           format == GdiGlyphFormat::LcdSymmetric,
           request.font.quality != 6,
+          orientation,
         )
       })
       .flatten();
     let rotation_radians = request.rotation_degrees.to_radians();
     let baseline_axis_x = rotation_radians.cos();
     let baseline_axis_y = rotation_radians.sin();
-    // GDI only synthesizes bold above the midpoint between FW_MEDIUM (500)
-    // and FW_SEMIBOLD (600). Fontique also reports weaker requested-weight
-    // mismatches as embolden candidates, so retain the Win32 cutoff here.
-    // See Wine win32u/font.c:create_gdi_font.
-    let synthesize_bold = face_data.synthesis.embolden() && request.font.weight > 550;
-    let synthetic_advance = if synthesize_bold { 1.0 } else { 0.0 };
+    // Win32 uses a one-device-pixel horizontal smear for small upright
+    // glyphs. Monochrome and ClearType apply it to the bilevel source,
+    // before packing or filtering, respectively.
+    let bitmap_bold = face_data.synthetic_bold
+      && vertical_ppem.round() <= 50.0
+      && request.rotation_degrees == 0.0
+      && format != GdiGlyphFormat::Grayscale;
+    let synthetic_advance = f32::from(face_data.synthetic_bold);
     let mut cursor_advance = 0.0;
     let mut glyphs = Vec::with_capacity(request.text.chars().count());
     for (index, ch) in request.text.chars().enumerate() {
@@ -4481,11 +4692,11 @@ impl RenderFontCache {
       )?;
       let vertical_path = gdi_vertical
         .as_ref()
-        .and_then(|hinting| hinting.draw(&face, glyph_id))
+        .and_then(|hinting| hinting.draw(&face, glyph_id, bitmap_bold))
         .unwrap_or(vertical_path);
       let horizontal_path = gdi_horizontal
         .as_ref()
-        .and_then(|hinting| hinting.draw(&face, glyph_id))
+        .and_then(|hinting| hinting.draw(&face, glyph_id, bitmap_bold))
         .unwrap_or(horizontal_path);
       let path = if horizontal_outline_hinting_key == vertical_hinting_key {
         vertical_path
@@ -4495,7 +4706,7 @@ impl RenderFontCache {
       let path = synthesize_gdi_font_path(
         path,
         face_data.synthesis.skew(),
-        synthesize_bold.then_some(vertical_ppem / 24.0),
+        (face_data.synthetic_bold && !bitmap_bold).then_some(vertical_ppem / 24.0),
       )?;
       let cursor_x = request.x + cursor_advance * baseline_axis_x;
       let cursor_y = request.baseline_y + cursor_advance * baseline_axis_y;
@@ -4504,9 +4715,9 @@ impl RenderFontCache {
         cursor_x,
         cursor_y,
         request.rotation_degrees,
-        1.0,
         vertical_scale,
         format,
+        bitmap_bold,
       ) {
         glyphs.push(glyph);
       }
@@ -4626,13 +4837,8 @@ fn combine_gdi_hinted_axes(
   builder.finish()
 }
 
-/// Applies the synthetic style selected by the GDI font mapper.
-///
-/// Wine's FreeType backend applies a 1:4 baseline-relative shear for fake
-/// italic and calls `FT_Outline_Embolden` with `ppem / 24` for fake bold. The
-/// latter expands toward positive X/Y while retaining the original left and
-/// bottom edges. A translated centered stroke is the equivalent path-domain
-/// dilation for tiny-skia and keeps those two bearings fixed.
+/// Shear in baseline coordinates for synthetic italic. Rotated, grayscale
+/// and large simulated-bold glyphs retain the outline-stroke approximation.
 fn synthesize_gdi_font_path(
   mut path: TinySkiaPath,
   skew_degrees: Option<f32>,
@@ -4721,26 +4927,20 @@ fn gdi_hinted_outline_transform(
   cursor_x: f32,
   baseline_y: f32,
   rotation_degrees: f32,
-  horizontal_scale: f32,
   vertical_scale: f32,
   x_samples: i32,
 ) -> TinySkiaTransform {
   let rotation_radians = rotation_degrees.to_radians();
   let cos = rotation_radians.cos();
   let sin = rotation_radians.sin();
-  let horizontal_scale = if horizontal_scale.is_finite() {
-    horizontal_scale
-  } else {
-    1.0
-  };
   let vertical_scale = if vertical_scale.is_finite() {
     vertical_scale
   } else {
     1.0
   };
   TinySkiaTransform::from_row(
-    cos * x_samples as f32 * horizontal_scale,
-    sin * horizontal_scale,
+    cos * x_samples as f32,
+    sin,
     sin * x_samples as f32 * vertical_scale,
     -cos * vertical_scale,
     cursor_x.fract() * x_samples as f32,
@@ -4778,9 +4978,9 @@ fn rasterize_gdi_glyph(
   cursor_x: f32,
   baseline_y: f32,
   rotation_degrees: f32,
-  horizontal_scale: f32,
   vertical_scale: f32,
   format: GdiGlyphFormat,
+  bitmap_bold: bool,
 ) -> Option<RenderedGlyph> {
   let x_samples = if format.is_lcd() {
     GDI_CLEARTYPE_X_SAMPLES
@@ -4791,7 +4991,6 @@ fn rasterize_gdi_glyph(
     cursor_x,
     baseline_y,
     rotation_degrees,
-    horizontal_scale,
     vertical_scale,
     x_samples,
   ))?;
@@ -4822,6 +5021,7 @@ fn rasterize_gdi_glyph(
     -(local_left as f32),
     -(local_top as f32),
   ))?;
+  let spread = if bitmap_bold { x_samples as usize } else { 0 };
   let data = match format {
     GdiGlyphFormat::Monochrome => {
       let raster = rasterize_gdi_monochrome_path(&path, width as usize, height as usize)?;
@@ -4829,14 +5029,18 @@ fn rasterize_gdi_glyph(
       local_top = local_top.saturating_add(i64::try_from(raster.offset_y).ok()?);
       width = u32::try_from(raster.width).ok()?;
       height = u32::try_from(raster.height).ok()?;
-      raster.coverage
+      expand_gdi_bold_scanlines(raster.coverage, raster.width, spread)?
     }
     GdiGlyphFormat::Grayscale => rasterize_gdi_grayscale_path(&path, width, height)?,
-    GdiGlyphFormat::Lcd => rasterize_gdi_cleartype_path(&path, width as usize, height as usize)?,
-    GdiGlyphFormat::LcdSymmetric => {
-      rasterize_gdi_symmetric_cleartype_path(&path, width as usize, height as usize)?
-    }
+    GdiGlyphFormat::Lcd | GdiGlyphFormat::LcdSymmetric => rasterize_gdi_cleartype_path(
+      &path,
+      width as usize,
+      height as usize,
+      format == GdiGlyphFormat::LcdSymmetric,
+      spread,
+    )?,
   };
+  width = width.checked_add(spread as u32)?;
   let top = (baseline_y.floor() as i32).saturating_add(i32::try_from(local_top).ok()?);
 
   match format {
@@ -4897,76 +5101,65 @@ fn rasterize_gdi_grayscale_path(path: &TinySkiaPath, width: u32, height: u32) ->
   rasterize_nonzero_path(path, width, height)
 }
 
-/// Rasterizes the bi-level source signal consumed by classic ClearType.
-///
-/// Microsoft's displaced-filtering paper defines RGB decimation over an
-/// input sampled at least six times horizontally and illustrates the source
-/// as a bi-level monochrome signal. Native Win32 playback into a white 32-bpp
-/// DIB confirms seven output coverage levels. Both the one-row and symmetric
-/// modes quantize to those levels, so the color levels alone do not identify
-/// the vertical sampling mode. This function handles the one-row source;
-/// symmetric smoothing uses the separate five-row weighted source below.
+/// Extend each ink run by one device pixel on the bilevel sampling grid.
+fn expand_gdi_bold_scanlines(coverage: Vec<u8>, width: usize, spread: usize) -> Option<Vec<u8>> {
+  if spread == 0 {
+    return Some(coverage);
+  }
+  let rows = coverage.chunks_exact(width);
+  let mut expanded = Vec::with_capacity(width.checked_add(spread)?.checked_mul(rows.len())?);
+  for row in rows {
+    let mut remaining = 0;
+    for sample in row.iter().copied().chain(std::iter::repeat_n(0, spread)) {
+      if sample != 0 {
+        remaining = spread + 1;
+      }
+      expanded.push(if remaining > 0 { u8::MAX } else { 0 });
+      remaining = remaining.saturating_sub(1);
+    }
+  }
+  Some(expanded)
+}
+
+/// Classic ClearType uses six horizontal samples and a single row. Symmetric
+/// ClearType integrates five rows with weights 1,2,3,2,1 before decimation.
 fn rasterize_gdi_cleartype_path(
   path: &TinySkiaPath,
   width: usize,
   height: usize,
-) -> Option<Vec<u8>> {
-  rasterize_gdi_cleartype_scanlines(path, width, height)
-}
-
-/// Symmetric ClearType integrates five vertical samples as well as the six
-/// horizontal samples consumed by the displaced RGB filter. Returns integer
-/// vertical weights in 0..=9, rather than eight-bit alpha; decimation resolves
-/// and quantizes both axes together.
-fn rasterize_gdi_symmetric_cleartype_path(
-  path: &TinySkiaPath,
-  width: usize,
-  height: usize,
-) -> Option<Vec<u8>> {
-  let high_height = height.checked_mul(5)?;
-  let path = path
-    .clone()
-    .transform(TinySkiaTransform::from_scale(1.0, 5.0))?;
-  let mut high = vec![0; width.checked_mul(high_height)?];
-  apply_gdi_smart_dropout_control(&path, &mut high, width, high_height, true, false);
-  let mut coverage = vec![0; width.checked_mul(height)?];
-  for y in 0..height {
-    for x in 0..width {
-      // The five-sample vertical tent has weights 1,2,3,2,1. Keep its
-      // integer sum until the horizontal filter quantizes the joint result.
-      coverage[y * width + x] = [1, 2, 3, 2, 1]
-        .into_iter()
-        .enumerate()
-        .map(|(row, weight)| {
-          if high[(y * 5 + row) * width + x] != 0 {
-            weight
-          } else {
-            0
-          }
-        })
-        .sum();
-    }
-  }
-  Some(coverage)
-}
-
-/// Produces classic 6x1 ClearType scanlines on the Win32 black-raster grid.
-fn rasterize_gdi_cleartype_scanlines(
-  path: &TinySkiaPath,
-  width: usize,
-  height: usize,
+  symmetric: bool,
+  spread: usize,
 ) -> Option<Vec<u8>> {
   if width == 0 || height == 0 {
     return None;
   }
-  // ClearType samples at the centres of its six horizontal subpixels,
-  // just as the black raster samples at device-pixel centres vertically.
-  // An additional half-sample translation would move the sampling lattice
-  // onto the outline grid. Native GDI controls with unhinted rectangular
-  // glyphs at 1/64-pixel phases distinguish these two contracts without
-  // depending on a font interpreter or its compatible-width adjustments.
-  let mut coverage = vec![0_u8; width.checked_mul(height)?];
-  apply_gdi_smart_dropout_control(path, &mut coverage, width, height, true, true);
+  let scaled;
+  let (path, high_height) = if symmetric {
+    scaled = path
+      .clone()
+      .transform(TinySkiaTransform::from_scale(1.0, 5.0))?;
+    (&scaled, height.checked_mul(5)?)
+  } else {
+    (path, height)
+  };
+  let mut high = vec![0; width.checked_mul(high_height)?];
+  apply_gdi_smart_dropout_control(path, &mut high, width, high_height, true, !symmetric);
+  let high = expand_gdi_bold_scanlines(high, width, spread)?;
+  if !symmetric {
+    return Some(high);
+  }
+  let width = width.checked_add(spread)?;
+  let mut coverage = vec![0; width.checked_mul(height)?];
+  for y in 0..height {
+    for x in 0..width {
+      coverage[y * width + x] = [1, 2, 3, 2, 1]
+        .into_iter()
+        .enumerate()
+        .filter(|(row, _)| high[(y * 5 + row) * width + x] != 0)
+        .map(|(_, weight)| weight)
+        .sum();
+    }
+  }
   Some(coverage)
 }
 
@@ -6119,6 +6312,7 @@ impl EmfVectorState {
       fonts: std::collections::HashMap::new(),
       current_brush: None,
       current_brush_is_solid: false,
+      path_fill_rule: tiny_skia::FillRule::EvenOdd,
       current_pen: Some(EmfPen {
         color: EmfColor { r: 0, g: 0, b: 0 },
         alpha: u8::MAX,
@@ -6228,11 +6422,9 @@ impl EmfVectorState {
   }
 
   fn resolve_pen(&self, mut pen: EmfPen) -> EmfPen {
-    if matches!(
+    if !matches!(
       pen.width_space,
-      EmfPenWidthSpace::Device
-        | EmfPenWidthSpace::CosmeticDevice
-        | EmfPenWidthSpace::DeviceEllipse { .. }
+      EmfPenWidthSpace::LogicalX | EmfPenWidthSpace::World
     ) {
       return pen;
     }
@@ -6255,25 +6447,20 @@ impl EmfVectorState {
       width * self.world_transform.m21 * scale_x,
       width * self.world_transform.m22 * scale_y,
     );
-    if self.wmf_compatible_playback && pen.width_space == EmfPenWidthSpace::LogicalX {
-      // The nonzero LOGPEN width is a logical diameter. Direct PlayMetaFile
-      // maps its outline, including the perpendicular axis, onto the device.
-      // The converted image route retains its existing realized scalar pen.
-      pen.width_space = EmfPenWidthSpace::DeviceEllipse {
-        x: x_axis.0.hypot(x_axis.1).max(1.0),
-        y: y_axis.0.hypot(y_axis.1).max(1.0),
+    let (x, y) = (x_axis.0.hypot(x_axis.1), y_axis.0.hypot(y_axis.1));
+    if pen.width_space == EmfPenWidthSpace::LogicalX {
+      pen.width = x.round().max(1.0) as usize;
+      pen.width_space = if self.wmf_compatible_playback {
+        EmfPenWidthSpace::DeviceEllipse {
+          x: x.max(1.0),
+          y: y.max(1.0),
+        }
+      } else {
+        EmfPenWidthSpace::ConvertedWmf { x, y }
       };
       return pen;
     }
-    let width = match pen.width_space {
-      EmfPenWidthSpace::Device
-      | EmfPenWidthSpace::CosmeticDevice
-      | EmfPenWidthSpace::DeviceEllipse { .. } => {
-        unreachable!("device pen returned before width mapping")
-      }
-      EmfPenWidthSpace::LogicalX => x_axis.0.hypot(x_axis.1),
-      EmfPenWidthSpace::World => x_axis.0.hypot(x_axis.1).max(y_axis.0.hypot(y_axis.1)),
-    };
+    let width = x.max(y);
     pen.width = if width.is_finite() {
       width.round().max(1.0) as usize
     } else {
@@ -7296,6 +7483,7 @@ impl EmfVectorState {
       emf_plus_page_scale: self.emf_plus_page_scale,
       current_brush: self.current_brush,
       current_brush_is_solid: self.current_brush_is_solid,
+      path_fill_rule: self.path_fill_rule,
       current_pen: self.current_pen,
       current_font: self.current_font,
       current_pos: self.current_pos,
@@ -7329,6 +7517,7 @@ impl EmfVectorState {
     self.emf_plus_page_scale = saved.emf_plus_page_scale;
     self.current_brush = saved.current_brush;
     self.current_brush_is_solid = saved.current_brush_is_solid;
+    self.path_fill_rule = saved.path_fill_rule;
     self.current_pen = saved.current_pen;
     self.current_font = saved.current_font;
     self.current_pos = saved.current_pos;
@@ -7397,6 +7586,7 @@ impl EmfVectorState {
     self.emf_plus_page_scale = 1.0;
     self.current_brush = None;
     self.current_brush_is_solid = false;
+    self.path_fill_rule = tiny_skia::FillRule::EvenOdd;
     self.current_pen = Some(EmfPen {
       color: EmfColor { r: 0, g: 0, b: 0 },
       alpha: u8::MAX,
@@ -7420,19 +7610,26 @@ impl EmfVectorState {
     self.fonts = bridge.fonts;
   }
 
-  fn set_clip_rect_logical(&mut self, left: i32, top: i32, right: i32, bottom: i32) {
-    let (x1, y1) = self.map_point(EmfPoint { x: left, y: top });
+  fn combine_wmf_clip_rect(
+    &mut self,
+    bounds: crate::wmf::WmfRectRecord,
+    mode: crate::emfplus::EmfPlusCombineMode,
+  ) {
+    let (x1, y1) = self.map_point(EmfPoint {
+      x: i32::from(bounds.left),
+      y: i32::from(bounds.top),
+    });
     let (x2, y2) = self.map_point(EmfPoint {
-      x: right,
-      y: bottom,
+      x: i32::from(bounds.right),
+      y: i32::from(bounds.bottom),
     });
     let rect = (
-      x1.min(x2).floor().max(0.0) as i32,
-      y1.min(y2).floor().max(0.0) as i32,
-      x1.max(x2).ceil().min(self.width as f32) as i32,
-      y1.max(y2).ceil().min(self.height as f32) as i32,
+      x1.min(x2).floor() as i32,
+      y1.min(y2).floor() as i32,
+      x1.max(x2).ceil() as i32,
+      y1.max(y2).ceil() as i32,
     );
-    self.set_clip_rect_device(rect, 0);
+    self.set_clip_rect_device(rect, mode as u8);
   }
 
   fn set_clip_rect_device(&mut self, rect: (i32, i32, i32, i32), combine_mode: u8) {
@@ -7670,6 +7867,46 @@ impl EmfVectorState {
     mask
   }
 
+  fn map_gdi_fill_point(&self, point: EmfPoint) -> (f32, f32) {
+    let (x, y) = self.map_point(point);
+    // Classic GDI uses POINTFIX's four fractional bits and integer sample
+    // centers. The scan converter samples at half-integer centers.
+    let axis = |v: f32| ((f64::from(v) * 16.0).round() / 16.0) as f32 + 0.5;
+    (axis(x), axis(y))
+  }
+
+  fn map_gdi_fill_polygon(&self, points: &[EmfPoint]) -> Vec<(f32, f32)> {
+    points.iter().map(|&p| self.map_gdi_fill_point(p)).collect()
+  }
+
+  fn fill_device_path(&mut self, path: &tiny_skia::Path) {
+    let Some(brush) = self.current_brush else {
+      return;
+    };
+    let bounds = path.bounds();
+    let left = (bounds.left().floor() as usize).min(self.width);
+    let top = (bounds.top().floor() as usize).min(self.height);
+    let right = (bounds.right().ceil() as usize).min(self.width);
+    let bottom = (bounds.bottom().ceil() as usize).min(self.height);
+    let width = right - left;
+    let Some(mut mask) = tiny_skia::Mask::new(width as u32, (bottom - top) as u32) else {
+      return;
+    };
+    mask.fill_path(
+      path,
+      self.path_fill_rule,
+      false,
+      tiny_skia::Transform::from_translate(-(left as f32), -(top as f32)),
+    );
+    for (y, row) in mask.data().chunks_exact(width).enumerate() {
+      for (x, &covered) in row.iter().enumerate() {
+        if covered != 0 {
+          self.set_vector_pixel((left + x) as i32, (top + y) as i32, brush);
+        }
+      }
+    }
+  }
+
   fn fill_polygon(&mut self, points: &[EmfPoint]) {
     let Some(color) = self.current_brush else {
       return;
@@ -7678,19 +7915,7 @@ impl EmfVectorState {
       return;
     }
 
-    let mapped = points
-      .iter()
-      .map(|point| {
-        let (x, y) = self.map_point(*point);
-        // Classic GDI keeps POINTFIX's four fractional bits and samples
-        // integer device centers. Translate into the half-pixel convention
-        // of the shared scan converter; EMF+ paths keep their own mapping.
-        // Native Polygon controls include fractional world transforms, which
-        // must not be rounded to LPtoDP's final integer coordinates first.
-        let axis = |value: f32| ((f64::from(value) * 16.0).round() / 16.0) as f32 + 0.5;
-        (axis(x), axis(y))
-      })
-      .collect::<Vec<_>>();
+    let mapped = self.map_gdi_fill_polygon(points);
     let width = self.width;
     let height = self.height;
     visit_polygon_scanline_spans(&mapped, width, height, |y, start, end| {
@@ -7726,10 +7951,7 @@ impl EmfVectorState {
       return;
     }
 
-    let mapped = points
-      .iter()
-      .map(|point| self.map_point(*point))
-      .collect::<Vec<_>>();
+    let mapped = self.map_gdi_fill_polygon(points);
     let width = self.width;
     let height = self.height;
     visit_polygon_scanline_spans(&mapped, width, height, |y, start, end| {
@@ -7801,6 +8023,22 @@ impl EmfVectorState {
       return;
     }
     let pen = self.resolve_pen(pen);
+    if let EmfPenWidthSpace::ConvertedWmf { x, y } = pen.width_space {
+      let mapped = points
+        .iter()
+        .map(|p| self.map_point(*p))
+        .collect::<Vec<_>>();
+      let surface = (0, 0, self.width as i32, self.height as i32);
+      let clip = self
+        .clip_rect
+        .map_or(surface, |clip| intersect_rects(surface, clip));
+      gdi_wide_pen::visit_stroke(&mapped, closed, (x, y), clip, |row, start, end| {
+        for col in start..end {
+          self.set_vector_pixel_with_alpha(col as i32, row as i32, pen.color, pen.alpha);
+        }
+      });
+      return;
+    }
     let mut coverage = vec![false; self.width * self.height];
     for pair in points.windows(2) {
       self.mark_line_coverage(pair[0], pair[1], pen, &mut coverage);
@@ -8087,6 +8325,7 @@ fn decode_vector_emf_as_png_with_dc_mode(
   if gdi_plus_dc_mode == GdiPlusDcMode::Scratch && !contains_emf_plus {
     state.begin_gdi_plus_dc();
   }
+  let mut fill_bracket = None;
   let mut emf_plus_playback = false;
   let mut emf_device_context = None;
 
@@ -8119,9 +8358,49 @@ fn decode_vector_emf_as_png_with_dc_mode(
       pos += record_size;
       continue;
     }
+    if record_type == crate::emf::EmfRecordType::BeginPath.raw()
+      && classic_path::is_fill_bracket(data, pos + record_size)
+    {
+      fill_bracket = Some(classic_path::PathBracket::default());
+    }
+    if let Some(bracket) = &mut fill_bracket
+      && !crate::emf::EmfRecordType::from_raw(record_type).is_some_and(classic_path::is_state)
+    {
+      let record = crate::emf::EmfRecordRef {
+        record_type,
+        data: &data[pos + 8..pos + record_size],
+      }
+      .parse_data()
+      .map_err(|e| e.to_string())?;
+      let mut current = state.current_pos;
+      let action = bracket.record(&record, &mut current, |p| {
+        let (x, y) = state.map_gdi_fill_point(p);
+        (x.is_finite() && y.is_finite()).then_some(tiny_skia::Point::from_xy(x, y))
+      });
+      state.current_pos = current;
+      if !bracket.has_path() {
+        fill_bracket = None;
+      }
+      match action {
+        classic_path::Action::Fill(path) => state.fill_device_path(&path),
+        classic_path::Action::Consumed => {}
+        classic_path::Action::Unsupported => {
+          return Err(format!("invalid EMF fill path at offset {pos}"));
+        }
+      }
+      pos += record_size;
+      continue;
+    }
     let mut consumed_following_record_size = 0usize;
 
     match record_type {
+      kind if kind == crate::emf::EmfRecordType::SetPolyfillMode.raw() && record_size >= 12 => {
+        match read_u32(data, pos + 8)? {
+          1 => state.path_fill_rule = tiny_skia::FillRule::EvenOdd,
+          2 => state.path_fill_rule = tiny_skia::FillRule::Winding,
+          _ => {}
+        }
+      }
       EMR_SET_WINDOW_ORG_EX if record_size >= 16 => {
         state.window_org_x = read_i32(data, pos + 8)?;
         state.window_org_y = read_i32(data, pos + 12)?;
@@ -9283,19 +9562,9 @@ fn same_bitmap_destination(first: EmfBitmapDrawTarget, second: EmfBitmapDrawTarg
 
 #[derive(Clone, Debug)]
 struct WmfSavedState {
-  window_org_x: i32,
-  window_org_y: i32,
-  window_ext_x: i32,
-  window_ext_y: i32,
-  viewport_org_x: i32,
-  viewport_org_y: i32,
-  viewport_ext_x: i32,
-  viewport_ext_y: i32,
-  current_brush: Option<EmfColor>,
-  current_pen: Option<EmfPen>,
+  canvas: EmfVectorSnapshot,
   current_pos: EmfPoint,
   text_color: EmfColor,
-  binary_raster_operation: WmfBinaryRasterOperation,
   background_color: EmfColor,
   current_pattern_brush: Option<WmfPatternBrush>,
   current_solid_brush: bool,
@@ -9392,22 +9661,38 @@ impl WmfRenderState {
       };
       options.output_scale(playback, canvas, natural)
     };
-    let output_scale_x = options.output_scale(options.playback_width_px, width, natural_width);
-    let output_scale_y = options.output_scale(options.playback_height_px, height, natural_height);
-    let text_output_scale_x = output_scale(
-      options
-        .text_playback_width(text_surface)
-        .or(options.playback_width_px),
-      width,
-      natural_width,
-    ) * conversion_frame_scale.map_or(1.0, |scale| scale.0);
-    let text_output_scale_y = output_scale(
-      options
-        .text_playback_height(text_surface)
-        .or(options.playback_height_px),
-      height,
-      natural_height,
-    ) * conversion_frame_scale.map_or(1.0, |scale| scale.1);
+    let (output_scale_x, output_scale_y, text_output_scale_x, text_output_scale_y) =
+      if let Some([w, h]) =
+        wmf_image_playback_size(metafile, options, [width as u32, height as u32])
+      {
+        let sx = w / natural_width as f32;
+        let sy = h / natural_height as f32;
+        (sx, sy, sx, sy)
+      } else {
+        let output_scale_x = options.output_scale(options.playback_width_px, width, natural_width);
+        let output_scale_y =
+          options.output_scale(options.playback_height_px, height, natural_height);
+        let text_output_scale_x = output_scale(
+          options
+            .text_playback_width(text_surface)
+            .or(options.playback_width_px),
+          width,
+          natural_width,
+        ) * conversion_frame_scale.map_or(1.0, |scale| scale.0);
+        let text_output_scale_y = output_scale(
+          options
+            .text_playback_height(text_surface)
+            .or(options.playback_height_px),
+          height,
+          natural_height,
+        ) * conversion_frame_scale.map_or(1.0, |scale| scale.1);
+        (
+          output_scale_x,
+          output_scale_y,
+          text_output_scale_x,
+          text_output_scale_y,
+        )
+      };
     let object_count = metafile.header.number_of_objects as usize;
     let background_color = options.background_color.unwrap_or([255; 3]);
     let mut rgb = vec![0; width * height * RGB_BYTES_PER_PIXEL];
@@ -9459,6 +9744,7 @@ impl WmfRenderState {
           b: 255,
         }),
         current_brush_is_solid: true,
+        path_fill_rule: tiny_skia::FillRule::EvenOdd,
         current_pen: Some(EmfPen {
           color: EmfColor { r: 0, g: 0, b: 0 },
           alpha: u8::MAX,
@@ -9526,19 +9812,9 @@ impl WmfRenderState {
 
   fn save_dc(&mut self) {
     self.saved.push(WmfSavedState {
-      window_org_x: self.canvas.window_org_x,
-      window_org_y: self.canvas.window_org_y,
-      window_ext_x: self.canvas.window_ext_x,
-      window_ext_y: self.canvas.window_ext_y,
-      viewport_org_x: self.canvas.viewport_org_x,
-      viewport_org_y: self.canvas.viewport_org_y,
-      viewport_ext_x: self.canvas.viewport_ext_x,
-      viewport_ext_y: self.canvas.viewport_ext_y,
-      current_brush: self.canvas.current_brush,
-      current_pen: self.canvas.current_pen,
+      canvas: self.canvas.snapshot(),
       current_pos: self.current_pos,
       text_color: self.text_color,
-      binary_raster_operation: self.canvas.binary_raster_operation,
       background_color: self.background_color,
       current_pattern_brush: self.current_pattern_brush.clone(),
       current_solid_brush: self.current_solid_brush,
@@ -9548,23 +9824,13 @@ impl WmfRenderState {
     });
   }
 
-  fn restore_dc(&mut self) {
-    let Some(saved) = self.saved.pop() else {
+  fn restore_dc(&mut self, level: i16) {
+    let Some(saved) = restore_wmf_saved_dc(&mut self.saved, level) else {
       return;
     };
-    self.canvas.window_org_x = saved.window_org_x;
-    self.canvas.window_org_y = saved.window_org_y;
-    self.canvas.window_ext_x = saved.window_ext_x;
-    self.canvas.window_ext_y = saved.window_ext_y;
-    self.canvas.viewport_org_x = saved.viewport_org_x;
-    self.canvas.viewport_org_y = saved.viewport_org_y;
-    self.canvas.viewport_ext_x = saved.viewport_ext_x;
-    self.canvas.viewport_ext_y = saved.viewport_ext_y;
-    self.canvas.current_brush = saved.current_brush;
-    self.canvas.current_pen = saved.current_pen;
+    self.canvas.restore_snapshot(saved.canvas);
     self.current_pos = saved.current_pos;
     self.text_color = saved.text_color;
-    self.canvas.binary_raster_operation = saved.binary_raster_operation;
     self.background_color = saved.background_color;
     self.current_pattern_brush = saved.current_pattern_brush;
     self.current_solid_brush = saved.current_solid_brush;
@@ -9782,6 +10048,23 @@ impl WmfRenderState {
   }
 
   fn fill_rect(&mut self, left: i32, top: i32, right: i32, bottom: i32) {
+    if left == right || top == bottom {
+      return;
+    }
+    let (left, top, right, bottom) = if self.canvas.wmf_compatible_playback {
+      (left, top, right, bottom)
+    } else {
+      // Converted META_RECTANGLE playback excludes the far
+      // logical corner before the destination transform. The same rectangle
+      // with reversed coordinates, a solid brush, or a pattern brush has
+      // identical coverage on the configured Office raster.
+      (
+        left.min(right),
+        top.min(bottom),
+        right.max(left) - 1,
+        bottom.max(top) - 1,
+      )
+    };
     let points = [
       EmfPoint { x: left, y: top },
       EmfPoint { x: right, y: top },
@@ -9877,7 +10160,7 @@ fn decode_wmf_as_raster(
     match parsed {
       WmfRecordData::Eof(_) => break,
       WmfRecordData::SaveDc => state.save_dc(),
-      WmfRecordData::RestoreDc(_) => state.restore_dc(),
+      WmfRecordData::RestoreDc(level) => state.restore_dc(level.value),
       WmfRecordData::SetWindowOrg(value) => {
         state.canvas.window_org_x = i32::from(value.x);
         state.canvas.window_org_y = i32::from(value.y);
@@ -9894,15 +10177,16 @@ fn decode_wmf_as_raster(
         state.canvas.viewport_ext_x = nonzero_mapping_extent(i32::from(value.x));
         state.canvas.viewport_ext_y = nonzero_mapping_extent(i32::from(value.y));
       }
-      WmfRecordData::IntersectClipRect(value) => {
-        state.canvas.set_clip_rect_logical(
-          i32::from(value.left),
-          i32::from(value.top),
-          i32::from(value.right),
-          i32::from(value.bottom),
-        );
+      WmfRecordData::IntersectClipRect(rect) => {
+        state
+          .canvas
+          .combine_wmf_clip_rect(rect, crate::emfplus::EmfPlusCombineMode::Intersect);
       }
-      WmfRecordData::ExcludeClipRect(_) => {}
+      WmfRecordData::ExcludeClipRect(rect) => {
+        state
+          .canvas
+          .combine_wmf_clip_rect(rect, crate::emfplus::EmfPlusCombineMode::Exclude);
+      }
       WmfRecordData::SetTextColor(value) => {
         state.text_color = color_ref_to_emf(value.color);
       }
@@ -9959,7 +10243,8 @@ fn decode_wmf_as_raster(
         });
       }
       WmfRecordData::CreateFontIndirect(value) => {
-        state.insert_object(WmfRenderObject::Font(wmf_text_font(&value)));
+        let font = state.canvas.font_cache.select_wmf_font(&value, options);
+        state.insert_object(WmfRenderObject::Font(font));
       }
       WmfRecordData::CreatePatternBrush(value) => {
         let pattern = value
@@ -10441,16 +10726,9 @@ fn wmf_conversion_physical_frame(
     if placeable.inch == 0 {
       return None;
     }
-    let axis = |extent: i32| {
-      // Word truncates the placeable extent when creating METAFILEPICT's
-      // integer hundredths-of-a-millimetre XExt/YExt. Rounding the rational
-      // value first changes GDI+'s eventual EMF frame and can alter a small
-      // hinted glyph even though the bitmap dimensions stay unchanged.
-      (f64::from(extent.unsigned_abs()) * 2540.0 / f64::from(placeable.inch)).floor() as f32
-    };
     Some((
-      axis(placeable.bounding_box_width()),
-      axis(placeable.bounding_box_height()),
+      placeable_extent_mm100(placeable.bounding_box_width(), u32::from(placeable.inch)),
+      placeable_extent_mm100(placeable.bounding_box_height(), u32::from(placeable.inch)),
     ))
   } else {
     let header = options.wmf_external_header?;
@@ -10461,12 +10739,56 @@ fn wmf_conversion_physical_frame(
   }
 }
 
+// METAFILEPICT XExt/YExt are truncated integer hundredths of a millimetre.
+fn placeable_extent_mm100(extent: i32, inch: u32) -> f32 {
+  (f64::from(extent.unsigned_abs()) * 2540.0 / f64::from(inch)).floor() as f32
+}
+
+fn wmf_image_playback_size(
+  metafile: &WmfMetafileRef<'_>,
+  options: RenderOptions,
+  canvas: [u32; 2],
+) -> Option<[f32; 2]> {
+  let reference = options.wmf_image_reference?;
+  let (w, h) = wmf_conversion_physical_frame(metafile, options).or_else(|| {
+    let inch = reference.fallback_units_per_inch;
+    if inch == 0 {
+      return None;
+    }
+    let (w, h) = wmf_record_window(metafile).1?;
+    Some((
+      placeable_extent_mm100(w, inch),
+      placeable_extent_mm100(h, inch),
+    ))
+  })?;
+  let device = reference
+    .device_pixels
+    .map(|v| i32::try_from(v).unwrap_or(0));
+  let mm = reference
+    .device_millimeters
+    .map(|v| i32::try_from(v).unwrap_or(0));
+  let bounds = image_bounds_from_frame([0, 0, w as i32, h as i32], device, mm)?;
+  let endpoints = bounds.playback_size(canvas);
+  // SetWinMetaFileBits records an integer viewport against the physical EMF
+  // frame. The DrawImage source rectangle quantizes its far endpoint separately.
+  Some(std::array::from_fn(|i| {
+    let pixels = f64::from([w, h][i]) * f64::from(device[i]) / (100.0 * f64::from(mm[i]));
+    (f64::from(endpoints[i]) * pixels.round().max(1.0) / pixels) as f32
+  }))
+}
+
 fn wmf_conversion_canvas_size(
   metafile: &WmfMetafileRef<'_>,
   options: RenderOptions,
 ) -> Option<(f32, f32)> {
   let profile = options.wmf_conversion_profile?;
-  let (width, height) = wmf_conversion_physical_frame(metafile, options)?;
+  wmf_physical_viewport_size(profile, wmf_conversion_physical_frame(metafile, options)?)
+}
+
+fn wmf_physical_viewport_size(
+  profile: WmfConversionProfile,
+  (width, height): (f32, f32),
+) -> Option<(f32, f32)> {
   if profile.dpi.contains(&0) || width <= 0.0 || height <= 0.0 {
     return None;
   }
@@ -10481,8 +10803,14 @@ fn wmf_conversion_frame_scale(
   options: RenderOptions,
 ) -> Option<(f32, f32)> {
   let profile = options.wmf_conversion_profile?;
-  let viewport = wmf_conversion_canvas_size(metafile, options)?;
-  let frame = wmf_conversion_physical_frame(metafile, options)?;
+  wmf_physical_viewport_scale(profile, wmf_conversion_physical_frame(metafile, options)?)
+}
+
+fn wmf_physical_viewport_scale(
+  profile: WmfConversionProfile,
+  frame: (f32, f32),
+) -> Option<(f32, f32)> {
+  let viewport = wmf_physical_viewport_size(profile, frame)?;
   if profile.device_pixels.contains(&0) || profile.device_millimeters.contains(&0) {
     return None;
   }
@@ -10556,26 +10884,24 @@ fn wmf_initial_window(
     return (0, 0, width, height);
   }
 
-  let mut org_x = 0;
-  let mut org_y = 0;
-  let mut ext_x = DEFAULT_RENDER_WIDTH as i32;
-  let mut ext_y = DEFAULT_RENDER_HEIGHT as i32;
+  let ((x, y), extent) = wmf_record_window(metafile);
+  let (w, h) = extent.unwrap_or((DEFAULT_RENDER_WIDTH as i32, DEFAULT_RENDER_HEIGHT as i32));
+  (x, y, nonzero_mapping_extent(w), nonzero_mapping_extent(h))
+}
+
+fn wmf_record_window(metafile: &WmfMetafileRef<'_>) -> ((i32, i32), Option<(i32, i32)>) {
+  let mut origin = (0, 0);
   for record in metafile.records() {
     match record.parse_data() {
-      Ok(WmfRecordData::SetWindowOrg(value)) => {
-        org_x = i32::from(value.x);
-        org_y = i32::from(value.y);
-      }
+      Ok(WmfRecordData::SetWindowOrg(value)) => origin = (i32::from(value.x), i32::from(value.y)),
       Ok(WmfRecordData::SetWindowExt(value)) => {
-        ext_x = nonzero_mapping_extent(i32::from(value.x));
-        ext_y = nonzero_mapping_extent(i32::from(value.y));
-        break;
+        return (origin, Some((i32::from(value.x), i32::from(value.y))));
       }
       Ok(WmfRecordData::Eof(_)) => break,
       _ => {}
     }
   }
-  (org_x, org_y, ext_x, ext_y)
+  (origin, None)
 }
 
 fn emf_bitmap_draw_target(
@@ -13783,6 +14109,7 @@ mod tests {
           font_data: fontique::Blob::new(std::sync::Arc::new(data)),
           face_index: 0,
           synthesis: FontSynthesis::default(),
+          synthetic_bold: false,
         }),
       );
       let glyphs = cache
@@ -14305,6 +14632,13 @@ mod tests {
     let ansi_table = make_table([1, 1, 1, 1]);
     let wrong_aspect = make_table([1, 4, 3, 3]);
 
+    assert_eq!(
+      vdmx_vertical_device_metrics(&ansi_table, 13, 238),
+      Some(GdiVerticalDeviceMetrics {
+        ascent: 14,
+        descent: 3
+      })
+    );
     assert_eq!(vdmx_vertical_device_metrics(&ansi_table, 13, symbol), None);
     assert_eq!(vdmx_vertical_device_metrics(&wrong_aspect, 13, ansi), None);
     assert_eq!(
@@ -14978,6 +15312,7 @@ mod tests {
           )),
           face_index: 0,
           synthesis: FontSynthesis::default(),
+          synthetic_bold: false,
         }),
       );
       let text = ExtTextRecord {
@@ -15238,6 +15573,7 @@ mod tests {
         suppress_bitmap_layers: false,
         wmf_external_header: None,
         wmf_conversion_profile: None,
+        wmf_image_reference: None,
         emf_text_advance_quantization: Default::default(),
         word_emf_vector_pens: false,
         word_emf_logical_font_metrics: false,
@@ -15266,6 +15602,7 @@ mod tests {
         suppress_bitmap_layers: false,
         wmf_external_header: None,
         wmf_conversion_profile: None,
+        wmf_image_reference: None,
         emf_text_advance_quantization: Default::default(),
         word_emf_vector_pens: false,
         word_emf_logical_font_metrics: false,
@@ -15322,6 +15659,81 @@ mod tests {
       }),
       (5.0, 3.0)
     );
+  }
+
+  #[test]
+  fn wmf_nested_clip_records_restore_the_saved_region() {
+    use crate::wmf::{WmfI16Record, WmfRectRecord};
+    let rect = |left, top, right, bottom| WmfRectRecord {
+      left,
+      top,
+      right,
+      bottom,
+    };
+    let pixel = |x, y| {
+      WmfRecordData::SetPixel(WmfSetPixelRecord {
+        color: crate::ColorRef {
+          red: 255,
+          ..Default::default()
+        },
+        x,
+        y,
+      })
+    };
+    for restore in [-2, 1] {
+      let records = [
+        WmfRecordData::SetWindowExt(WmfPointRecord { x: 8, y: 8 }),
+        WmfRecordData::IntersectClipRect(rect(1, 1, 7, 7)),
+        WmfRecordData::ExcludeClipRect(rect(3, 3, 5, 5)),
+        WmfRecordData::SaveDc,
+        WmfRecordData::IntersectClipRect(rect(0, 0, 2, 8)),
+        WmfRecordData::SaveDc,
+        WmfRecordData::IntersectClipRect(rect(0, 6, 8, 8)),
+        pixel(1, 1),
+        pixel(1, 6),
+        WmfRecordData::RestoreDc(WmfI16Record { value: restore }),
+        pixel(5, 2),
+        pixel(4, 4),
+        pixel(0, 3),
+        WmfRecordData::Eof(crate::wmf::WmfEofRecord::default()),
+      ];
+      let metafile = WmfMetafile {
+        placeable_header: None,
+        header: WmfHeader {
+          metafile_type: WmfMetafileType::Memory.raw(),
+          header_size_words: 9,
+          version: WmfMetafileVersion::Version300.raw(),
+          file_size_words: 0,
+          number_of_objects: 0,
+          max_record_words: 0,
+          number_of_parameters: 0,
+        },
+        records: records
+          .into_iter()
+          .map(|r| r.to_record().unwrap())
+          .collect(),
+        trailing_data: Vec::new(),
+      };
+      let rendered = decode_metafile_as_raster(&metafile.to_bytes().unwrap(), Some("image/wmf"))
+        .unwrap()
+        .unwrap();
+      let image = image::load_from_memory(&rendered.data).unwrap().to_rgb8();
+      let red = [255, 0, 0];
+      let white = [255; 3];
+      for (x, y, expected) in [
+        (1, 1, white),
+        (1, 6, red),
+        (5, 2, red),
+        (4, 4, white),
+        (0, 3, white),
+      ] {
+        assert_eq!(
+          image.get_pixel(x, y).0,
+          expected,
+          "restore {restore}, pixel ({x},{y})"
+        );
+      }
+    }
   }
 
   #[test]
@@ -16391,7 +16803,7 @@ mod tests {
         state.select_object(0);
         assert_eq!(state.initial_system_font, None);
         assert_eq!(state.current_font_raw_height, -11);
-        state.restore();
+        state.restore(-1);
         assert_eq!(state.initial_system_font, Some(profile));
         assert_eq!(state.current_font_height, i32::from(playback_height));
         raster.save_dc();
@@ -16399,9 +16811,56 @@ mod tests {
         raster.select_object(0);
         assert_eq!(raster.initial_system_font, None);
         assert_eq!(raster.current_font.height, -11);
-        raster.restore_dc();
+        raster.restore_dc(-1);
         assert_eq!(raster.initial_system_font, Some(profile));
         assert_eq!(raster.current_font.height, i32::from(playback_height));
+      }
+    }
+  }
+
+  #[test]
+  fn wmf_image_playback_matches_native_integer_source_rectangle() {
+    let bytes = copy_bitmap_wmf();
+    let mut metafile = WmfMetafileRef::from_bytes(&bytes).unwrap();
+    // PowerPoint DrawImage controls at a 1999 x 1499 destination. The small
+    // frame distinguishes rounding the recording viewport from rounding the
+    // inclusive source rectangle when scaling to the playback device.
+    for (width, height, inch, expected) in [
+      (2938, 2203, 96, [1998.1777, 1498.124]),
+      (171, 157, 314, [1998.8982, 1498.4369]),
+    ] {
+      metafile.placeable_header = Some(
+        crate::wmf::WmfPlaceableHeader {
+          key: crate::wmf::PLACEABLE_KEY,
+          handle: 0,
+          left: 0,
+          top: 0,
+          right: width,
+          bottom: height,
+          inch,
+          reserved: 0,
+          checksum: 0,
+        }
+        .with_computed_checksum(),
+      );
+      let size = super::wmf_image_playback_size(
+        &metafile,
+        RenderOptions {
+          wmf_image_reference: Some(super::WmfImageReference {
+            device_pixels: [3840, 2160],
+            device_millimeters: [697, 392],
+            fallback_units_per_inch: 139,
+          }),
+          ..RenderOptions::default()
+        },
+        [1999, 1499],
+      )
+      .unwrap();
+      for (component, target) in size.into_iter().zip(expected) {
+        assert!(
+          (component - target).abs() < 0.001,
+          "{component} vs {target}"
+        );
       }
     }
   }
@@ -17373,6 +17832,12 @@ mod tests {
     let image = image::load_from_memory_with_format(&decoded.data, image::ImageFormat::Png)
       .unwrap()
       .to_rgb8();
+    // The far logical corner of (1, 1)-(7, 7) is excluded before
+    // playback. The default black pen sits on column/row 6.
+    assert_eq!(image.get_pixel(6, 3).0, [0, 0, 0]);
+    assert_eq!(image.get_pixel(3, 6).0, [0, 0, 0]);
+    assert_eq!(image.get_pixel(7, 3).0, [255, 255, 255]);
+    assert_eq!(image.get_pixel(3, 7).0, [255, 255, 255]);
     let first = image.get_pixel(3, 3).0;
     let second = image.get_pixel(4, 3).0;
 
@@ -17418,6 +17883,7 @@ mod tests {
         suppress_bitmap_layers: false,
         wmf_external_header: None,
         wmf_conversion_profile: None,
+        wmf_image_reference: None,
         emf_text_advance_quantization: Default::default(),
         word_emf_vector_pens: false,
         word_emf_logical_font_metrics: false,
@@ -17465,6 +17931,7 @@ mod tests {
         suppress_bitmap_layers: false,
         wmf_external_header: None,
         wmf_conversion_profile: None,
+        wmf_image_reference: None,
         emf_text_advance_quantization: Default::default(),
         word_emf_vector_pens: false,
         word_emf_logical_font_metrics: false,
@@ -17706,6 +18173,87 @@ mod tests {
   }
 
   #[test]
+  fn bracketed_cubic_fill_uses_the_selected_brush_and_rule_for_open_figures() {
+    use crate::emf::{EmfRecordType, EmrFillPath, EmrPolyPointsS};
+    use crate::types::PointS;
+    for (rule, expected_center) in [(1u32, [255, 255, 255]), (2, [255, 0, 0])] {
+      let data = metafile_with_header_bounds(
+        19,
+        19,
+        vec![
+          create_solid_brush_record(1, 0xff),
+          EmfRecordData::BeginPath.to_record().unwrap(),
+          move_to_ex_record(2, 2),
+          line_to_record(18, 2),
+          line_to_record(18, 18),
+          line_to_record(2, 18),
+          EmfRecordData::CloseFigure.to_record().unwrap(),
+          move_to_ex_record(6, 6),
+          EmfRecordData::PolyBezierTo16(EmrPolyPointsS {
+            bounds: RectL::default(),
+            points: vec![
+              PointS { x: 8, y: 4 },
+              PointS { x: 12, y: 4 },
+              PointS { x: 14, y: 6 },
+            ],
+          })
+          .to_record()
+          .unwrap(),
+          line_to_record(14, 14),
+          line_to_record(6, 14),
+          EmfRecordData::EndPath.to_record().unwrap(),
+          extent_record(EmfRecordType::SetViewportOrgEx.raw(), 40, 40),
+          select_object_record(1),
+          EmfRecord::new(
+            EmfRecordType::SetPolyfillMode.raw(),
+            rule.to_le_bytes().to_vec(),
+          ),
+          EmfRecordData::FillPath(EmrFillPath {
+            bounds: RectL::default(),
+          })
+          .to_record()
+          .unwrap(),
+        ],
+      );
+      let operations =
+        extract_metafile_fill_operations(&data, Some("image/x-emf"), RenderOptions::default())
+          .unwrap()
+          .unwrap();
+      let [
+        MetafileFillOperation::Path {
+          path,
+          color,
+          fill_rule,
+        },
+      ] = operations.as_slice()
+      else {
+        panic!("expected one path fill");
+      };
+      assert_eq!(*color, [255, 0, 0]);
+      assert_eq!(
+        *fill_rule,
+        if rule == 1 {
+          MetafileVectorFillRule::Alternate
+        } else {
+          MetafileVectorFillRule::Winding
+        }
+      );
+      assert!(
+        path
+          .segments()
+          .any(|s| matches!(s, TinySkiaPathSegment::CubicTo(..)))
+      );
+      assert!(path.bounds().right() <= 1.0);
+      let decoded =
+        decode_vector_emf_as_png(&data, RenderOptions::default(), GdiTextSurface::Color).unwrap();
+      let pixels = image::load_from_memory(&decoded.data).unwrap().to_rgb8();
+      assert_eq!(pixels.get_pixel(4, 10).0, [255, 0, 0]);
+      assert_eq!(pixels.get_pixel(10, 10).0, expected_center);
+      assert_eq!(pixels.get_pixel(0, 0).0, [255, 255, 255]);
+    }
+  }
+
+  #[test]
   fn metafile_vector_scene_rejects_a_visible_polygon_pen() {
     let metafile = metafile_with_header_bounds(
       9,
@@ -17754,7 +18302,7 @@ mod tests {
     .unwrap()
     .expect("complete clipped rectangle followed by an independent line");
     assert_eq!(drawing.operations.len(), 3);
-    let super::MetafileVectorDraw::Fill { fill, clip } = &drawing.operations[0] else {
+    let super::MetafileVectorDraw::Fill { fill, clip, .. } = &drawing.operations[0] else {
       panic!("rectangle fill must precede its outline");
     };
     assert_eq!(fill.color, [255, 0, 0]);
@@ -18733,6 +19281,39 @@ mod tests {
   }
 
   #[test]
+  fn powerpoint_single_dib_uses_fractional_frame_and_preserves_later_paint() {
+    let make = |records| {
+      let mut emf = metafile_with_records(records);
+      for (offset, value) in [
+        (EMF_FRAME_RIGHT_OFFSET, 250i32),
+        (EMF_FRAME_BOTTOM_OFFSET, 350),
+        (EMF_DEVICE_WIDTH_OFFSET, 100),
+        (EMF_DEVICE_HEIGHT_OFFSET, 100),
+        (EMF_MILLIMETERS_WIDTH_OFFSET, 100),
+        (EMF_MILLIMETERS_HEIGHT_OFFSET, 100),
+      ] {
+        emf[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+      }
+      emf
+    };
+    let bitmap = stretch_record(bitmap_info(2, 2, 24, BI_RGB), vec![0; 16]);
+    let picture = super::extract_powerpoint_emf_bitmap_picture(
+      &make(vec![bitmap.clone()]),
+      RenderOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(picture.source_size, [2, 2]);
+    assert!((picture.bitmap.width - 2.0 / 3.5).abs() < 1e-6);
+    assert!((picture.bitmap.height - 2.0 / 4.5).abs() < 1e-6);
+    for later in [bitmap.clone(), set_pixel_record(0, 0, 0xFF)] {
+      let emf = make(vec![bitmap.clone(), later]);
+      assert!(
+        super::extract_powerpoint_emf_bitmap_picture(&emf, RenderOptions::default()).is_none()
+      );
+    }
+  }
+
+  #[test]
   fn emf_negative_window_extent_keeps_stretch_dibits_on_canvas() {
     let bits = vec![
       0, 0, 255, 0, 255, 0, 0, 0, // bottom row: red, green, padding
@@ -19484,8 +20065,8 @@ mod tests {
         10.0,
         0.0,
         1.0,
-        1.0,
         GdiGlyphFormat::Lcd,
+        false,
       )
       .unwrap();
       let RenderedGlyphMask::Lcd(coverage) = glyph.mask else {
@@ -19515,27 +20096,32 @@ mod tests {
     let path = builder.finish().unwrap();
 
     assert_eq!(
-      rasterize_gdi_cleartype_scanlines(&path, 3, 3).unwrap(),
+      rasterize_gdi_cleartype_path(&path, 3, 3, false, 0).unwrap(),
       [255, 255, 0, 255, 255, 0, 0, 0, 0],
       "device-row and high-resolution X centres produce the bi-level ClearType source"
     );
   }
 
   #[test]
-  fn gdi_cleartype_path_preserves_the_bilevel_source() {
-    let mut builder = TinySkiaPathBuilder::new();
-    builder.move_to(0.25, 0.25);
-    builder.line_to(1.75, 0.25);
-    builder.line_to(1.75, 1.75);
-    builder.line_to(0.25, 1.75);
-    builder.close();
-    let path = builder.finish().unwrap();
-
+  fn gdi_small_bold_extends_ink_before_filtering_and_preserves_counters() {
+    let data = vec![0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255];
     assert_eq!(
-      rasterize_gdi_cleartype_path(&path, 3, 3).unwrap(),
-      [255, 255, 0, 255, 255, 0, 0, 0, 0],
-      "the path wrapper must not introduce analytical or vertical area coverage"
+      expand_gdi_bold_scanlines(data, 6, 1).unwrap(),
+      [0, 255, 255, 0, 0, 255, 255, 0, 0, 0, 0, 0, 255, 255]
     );
+    let mut path = TinySkiaPathBuilder::new();
+    path.move_to(1.0, 0.0);
+    path.line_to(2.0, 0.0);
+    path.line_to(2.0, 1.0);
+    path.line_to(1.0, 1.0);
+    path.close();
+    let path = path.finish().unwrap();
+    for (symmetric, full) in [(false, 255), (true, 9)] {
+      assert_eq!(
+        rasterize_gdi_cleartype_path(&path, 3, 1, symmetric, 6).unwrap(),
+        [0, full, full, full, full, full, full, full, 0]
+      );
+    }
   }
 
   #[test]
@@ -20175,8 +20761,8 @@ mod tests {
           10.0,
           0.0,
           1.0,
-          1.0,
           GdiGlyphFormat::LcdSymmetric,
+          false,
         )
         .unwrap();
         let RenderedGlyphMask::Lcd(coverage) = &glyph.mask else {
@@ -20220,35 +20806,59 @@ mod tests {
   }
 
   #[test]
-  fn gdi_cleartype_gasp_selects_native_vertical_smoothing() {
-    assert!(gdi_cleartype_symmetric_smoothing(None, 23));
-    assert!(gdi_cleartype_symmetric_smoothing(Some(&[]), 23));
+  fn gdi_gasp_selects_native_bitmap_format_at_each_size() {
+    use skrifa::raw::{FontData, FontRead};
+    let format = |requested: GdiGlyphFormat, bytes: &[u8], size| {
+      requested.for_font(Gasp::read(FontData::new(bytes)).ok(), size)
+    };
+    use GdiGlyphFormat::{Grayscale, Lcd, LcdSymmetric, Monochrome};
+    assert_eq!(format(Lcd, &[], 23), LcdSymmetric);
+    assert_eq!(format(Grayscale, &[], 23), Grayscale);
     for version in 0_u16..=1 {
       for flags in 0_u16..16 {
         let table = [version, 1, 65535, flags]
           .into_iter()
           .flat_map(u16::to_be_bytes)
           .collect::<Vec<_>>();
-        let expected = version == 0 || !(4..8).contains(&flags);
         assert_eq!(
-          gdi_cleartype_symmetric_smoothing(Some(&table), 23),
-          expected,
-          "version {version}, flags {flags}"
+          format(Lcd, &table, 23),
+          if version == 1 && (4..8).contains(&flags) {
+            Lcd
+          } else {
+            LcdSymmetric
+          }
+        );
+        assert_eq!(
+          format(Grayscale, &table, 23),
+          if flags & 2 == 0 {
+            Monochrome
+          } else {
+            Grayscale
+          }
         );
       }
     }
-    let ranges = [1_u16, 2, 16, 5, 65535, 15]
+    let ranges = [1_u16, 2, 28, 5, 65535, 15]
       .into_iter()
       .flat_map(u16::to_be_bytes)
       .collect::<Vec<_>>();
-    assert!(!gdi_cleartype_symmetric_smoothing(Some(&ranges), 16));
-    assert!(gdi_cleartype_symmetric_smoothing(Some(&ranges), 17));
+    assert_eq!(format(Lcd, &ranges, 28), Lcd);
+    assert_eq!(format(Lcd, &ranges, 29), LcdSymmetric);
+    assert_eq!(format(Grayscale, &ranges, 28), Monochrome);
+    assert_eq!(format(Grayscale, &ranges, 29), Grayscale);
   }
   fn assert_gdi_instruction_sheet(font: &[u8], native: &[u8], compatible_widths: bool) {
     let bytes = copy_bitmap_wmf();
     let mf = WmfMetafileRef::from_bytes(&bytes).unwrap();
     let face = FontRef::new(font).unwrap();
-    let hinting = gdi_hinting::GdiHinting::new(&face, 64.0, true, compatible_widths).unwrap();
+    let hinting = gdi_hinting::GdiHinting::new(
+      &face,
+      64.0,
+      true,
+      compatible_widths,
+      gdi_hinting::FontOrientation::Horizontal,
+    )
+    .unwrap();
     let mut state = WmfRenderState::new(
       &mf,
       RenderOptions {
@@ -20264,15 +20874,15 @@ mod tests {
     .unwrap();
     for i in 0..64u32 {
       let id = face.charmap().map(char::from_u32(33 + i).unwrap()).unwrap();
-      let path = hinting.draw(&face, id).unwrap();
+      let path = hinting.draw(&face, id, false).unwrap();
       let glyph = rasterize_gdi_glyph(
         path,
         (10 + i % 32 * 8) as f32,
         (10 + i / 32 * 12) as f32,
         0.0,
         1.0,
-        1.0,
         GdiGlyphFormat::LcdSymmetric,
+        false,
       )
       .unwrap();
       state
@@ -20341,14 +20951,30 @@ mod tests {
   #[test]
   fn gdi_cleartype_adapter_preserves_uninstructed_fallback() {
     let face = FontRef::new(include_bytes!("render/testdata/cleartype-rectangle.ttf")).unwrap();
-    let hinting = gdi_hinting::GdiHinting::new(&face, 64.0, true, true).unwrap();
+    let hinting = gdi_hinting::GdiHinting::new(
+      &face,
+      64.0,
+      true,
+      true,
+      gdi_hinting::FontOrientation::Horizontal,
+    )
+    .unwrap();
     assert!(
       hinting
-        .draw(&face, face.charmap().map('A').unwrap())
+        .draw(&face, face.charmap().map('A').unwrap(), false)
         .is_none()
     );
     for ppem in [0.0, -1.0, f32::NAN, f32::INFINITY] {
-      assert!(gdi_hinting::GdiHinting::new(&face, ppem, true, true).is_none());
+      assert!(
+        gdi_hinting::GdiHinting::new(
+          &face,
+          ppem,
+          true,
+          true,
+          gdi_hinting::FontOrientation::Horizontal
+        )
+        .is_none()
+      );
     }
   }
 }

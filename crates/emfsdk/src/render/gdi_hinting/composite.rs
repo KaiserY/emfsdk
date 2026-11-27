@@ -29,7 +29,7 @@ impl GdiHinting {
     let glyf = font.glyf().ok()?;
     let loca = font.loca(None).ok()?;
     let Glyph::Composite(glyph) = loca.get_glyf(id, &glyf).ok()?? else {
-      return self.hint_simple(font, id);
+      return self.hint_simple(font, id, false);
     };
     let instructions = glyph.instructions().filter(|code| !code.is_empty())?;
     let upem = font.head().ok()?.units_per_em();

@@ -255,6 +255,7 @@ pub(super) fn rectangle(interpreter: &mut VectorInterpreter, rect: crate::types:
         fill_rule: interpreter.graphics.fill_rule,
       },
       clip: interpreter.graphics.clip,
+      excluded_clip: interpreter.graphics.excluded_clip,
     });
   }
   stroke.is_none_or(|stroke| emit(interpreter, points, stroke, true))
@@ -274,8 +275,10 @@ fn emit(
     color: stroke.color,
     width: stroke.width,
     line_cap: stroke.cap,
+    interior_clip: None,
     closed,
     clip: interpreter.graphics.clip,
+    excluded_clip: interpreter.graphics.excluded_clip,
   });
   true
 }

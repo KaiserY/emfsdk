@@ -146,10 +146,23 @@ fn contains(outer: Bounds, inner: Bounds) -> bool {
 }
 
 pub(super) fn can_lift(data: &[u8], word_minimum: Option<f32>, logical_font_metrics: bool) -> bool {
-  analyze(data, word_minimum, logical_font_metrics).unwrap_or(false)
+  analyze(data, word_minimum, logical_font_metrics, None).unwrap_or(false)
 }
 
-fn analyze(data: &[u8], word_minimum: Option<f32>, logical_font_metrics: bool) -> Option<bool> {
+/// IntersectClipRect records materialized by the PowerPoint OLE exporter.
+pub(super) fn powerpoint_text_clips(data: &[u8], logical_font_metrics: bool) -> Option<Vec<usize>> {
+  let mut clips = Vec::new();
+  analyze(data, None, logical_font_metrics, Some(&mut clips))?.then_some(clips)
+}
+
+fn analyze(
+  data: &[u8],
+  word_minimum: Option<f32>,
+  logical_font_metrics: bool,
+  mut powerpoint_clips: Option<&mut Vec<usize>>,
+) -> Option<bool> {
+  let ordered = powerpoint_clips.is_some();
+  let mut committed_clips = 0;
   let metafile = EmfMetafileRef::from_bytes(data).ok()?;
   let mut dc = Dc::default();
   let mut saved = Vec::new();
@@ -158,11 +171,14 @@ fn analyze(data: &[u8], word_minimum: Option<f32>, logical_font_metrics: bool) -
   let mut graphics: Vec<(Bounds, Option<ColorRef>)> = Vec::new();
   let mut emf_plus = false;
   let mut get_dc = false;
-  for record in metafile.records() {
+  for (index, record) in metafile.records().enumerate() {
     let parsed = record.parse_data().ok()?;
     if let EmfRecordData::Comment(EmrComment::EmfPlus { records, .. }) = &parsed {
       // MS-EMFPLUS 1.3 and 2.3.3.2: only GetDC's classical interval is
       // consumed by EMF+ playback. Never lift the independent Dual fallback.
+      if let Some(clips) = &mut powerpoint_clips {
+        clips.truncate(committed_clips);
+      }
       get_dc = false;
       for record in records {
         match record.record_kind()? {
@@ -183,6 +199,14 @@ fn analyze(data: &[u8], word_minimum: Option<f32>, logical_font_metrics: bool) -
                 Some(EmfPlusUnitType::Display | EmfPlusUnitType::Pixel)
               )
             {
+              return Some(false);
+            }
+          }
+          EmfPlusRecordType::SetWorldTransform if ordered => {
+            let EmfPlusRecordData::SetWorldTransform(m) = record.parse_data().ok()? else {
+              return Some(false);
+            };
+            if [m.m11, m.m12, m.m21, m.m22, m.dx, m.dy] != [1.0, 0.0, 0.0, 1.0, 0.0, 0.0] {
               return Some(false);
             }
           }
@@ -229,6 +253,9 @@ fn analyze(data: &[u8], word_minimum: Option<f32>, logical_font_metrics: bool) -
       | EmfRecordData::RealizePalette => {}
       EmfRecordData::SetTextColor(value) => dc.text_color = value.color,
       EmfRecordData::IntersectClipRect(value) => {
+        if let Some(clips) = &mut powerpoint_clips {
+          clips.push(index);
+        }
         let bounds = dc.rectangle(value.rect);
         dc.clip = Some(if let Some(previous) = dc.clip {
           [
@@ -242,8 +269,16 @@ fn analyze(data: &[u8], word_minimum: Option<f32>, logical_font_metrics: bool) -
         });
       }
       EmfRecordData::ExtSelectClipRgn(value) => {
-        dc.clip = super::emf_mapping::copied_rectangle(&value)?
-          .map(|rect| super::emf_mapping::device_edges(rect, [0.0; 2], [1.0; 2]));
+        let region = super::emf_mapping::copied_rectangle(&value)?;
+        if let Some(clips) = &powerpoint_clips {
+          // PowerPoint applies the preceding intersections when GDI explicitly
+          // clears the selected region. A bare RestoreDC discards that range.
+          if region.is_some() {
+            return Some(false);
+          }
+          committed_clips = clips.len();
+        }
+        dc.clip = region.map(|rect| super::emf_mapping::device_edges(rect, [0.0; 2], [1.0; 2]));
       }
       // The extractor consumes ordinary horizontal/vertical alignment.
       // Record ink bounds already include that displacement and escapement.
@@ -253,8 +288,18 @@ fn analyze(data: &[u8], word_minimum: Option<f32>, logical_font_metrics: bool) -
           && matches!(value.text_alignment_mode & 0x18, 0 | 8 | 24) => {}
       EmfRecordData::SetBkMode(value) => dc.opaque = value.background_mode == 2,
       EmfRecordData::SetBkColor(value) => dc.background = value.color,
+      EmfRecordData::SaveDc if ordered && dc.clip.is_some() => {
+        // An inherited region can span several nested drawing groups. This
+        // route handles independent clip ranges within each saved DC.
+        return Some(false);
+      }
       EmfRecordData::SaveDc => saved.push(dc),
-      EmfRecordData::RestoreDc(value) if value.saved_dc == -1 => dc = saved.pop()?,
+      EmfRecordData::RestoreDc(value) if value.saved_dc == -1 => {
+        dc = saved.pop()?;
+        if let Some(clips) = &mut powerpoint_clips {
+          clips.truncate(committed_clips);
+        }
+      }
       EmfRecordData::ExtCreateFontIndirectW(value) => {
         let font = value.font.log_font()?;
         if font.height == 0
@@ -361,6 +406,17 @@ fn analyze(data: &[u8], word_minimum: Option<f32>, logical_font_metrics: bool) -
         objects.remove(&value.object_index);
       }
       EmfRecordData::MoveToEx(value) => dc.current = value.point,
+      // The ordered vector interpreter validates each of these paints.
+      // Their ink cannot cross a text record when playback order is retained.
+      EmfRecordData::LineTo(_)
+      | EmfRecordData::Rectangle(_)
+      | EmfRecordData::Polygon16(_)
+      | EmfRecordData::Polyline16(_)
+      | EmfRecordData::BitBlt(_)
+        if ordered =>
+      {
+        continue;
+      }
       EmfRecordData::LineTo(value) => {
         if let Some(pen) = dc.pen {
           let margin = dc.pen_margin(pen);
@@ -435,7 +491,12 @@ fn analyze(data: &[u8], word_minimum: Option<f32>, logical_font_metrics: bool) -
         painted.push((bounds, Some(color)));
       }
       EmfRecordData::ExtTextOutW(value) => {
-        if !dc.font_selected
+        // With no string or output flags, ExtTextOut paints no ink or background.
+        if ordered && value.text.options.is_empty() && value.text.text.as_str().ok()?.is_empty() {
+          continue;
+        }
+        if (ordered && dc.opaque)
+          || !dc.font_selected
           || (dc.font_compatible_only && value.graphics_mode != 1)
           || !(value.text.options - ExtTextOutOptions::CLIPPED).is_empty()
           || !value.text.dx_buffer_present
@@ -456,7 +517,7 @@ fn analyze(data: &[u8], word_minimum: Option<f32>, logical_font_metrics: bool) -
             return Some(false);
           }
         }
-        if dc.clip.is_some_and(|clip| !intersects(clip, bounds)) {
+        if !ordered && dc.clip.is_some_and(|clip| !intersects(clip, bounds)) {
           return Some(false);
         }
         if dc.opaque
@@ -469,9 +530,14 @@ fn analyze(data: &[u8], word_minimum: Option<f32>, logical_font_metrics: bool) -
         {
           return Some(false);
         }
-        text_bounds.push((bounds, (!dc.opaque).then_some(dc.text_color)));
+        if !ordered {
+          text_bounds.push((bounds, (!dc.opaque).then_some(dc.text_color)));
+        }
       }
       _ => return Some(false),
+    }
+    if ordered {
+      continue;
     }
     // Only visible graphics can cover an already lifted string. Clip bounds
     // belong to the recording device, just like EMR_EXTTEXTOUTW.Bounds.
@@ -499,5 +565,8 @@ fn analyze(data: &[u8], word_minimum: Option<f32>, logical_font_metrics: bool) -
     }
     graphics.extend(painted);
   }
-  Some(!text_bounds.is_empty())
+  if let Some(clips) = powerpoint_clips {
+    clips.truncate(committed_clips);
+  }
+  Some(ordered || !text_bounds.is_empty())
 }

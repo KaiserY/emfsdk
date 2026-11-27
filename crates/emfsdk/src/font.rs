@@ -42,6 +42,7 @@ pub fn vdmx_vertical_device_metrics(
 
 fn vdmx_entries(table: &[u8], char_set: u8) -> Option<(&[u8], u8, u8)> {
   const ANSI_CHARSET: u8 = 0;
+  const SYMBOL_CHARSET: u8 = 2;
   const HEADER_SIZE: usize = 6;
   const RATIO_SIZE: usize = 4;
   const GROUP_HEADER_SIZE: usize = 4;
@@ -69,11 +70,11 @@ fn vdmx_entries(table: &[u8], char_set: u8) -> Option<(&[u8], u8, u8)> {
     let ratio_offset = HEADER_SIZE + index * RATIO_SIZE;
     let ratio = table.get(ratio_offset..ratio_offset + RATIO_SIZE)?;
     let char_set_matches = match version {
-      // Version 0 uses 1 for the Windows ANSI subset; 0 is the complete
-      // symbol/dingbat repertoire. Microsoft specifies that Windows ignores
-      // non-ANSI-subset entries for ANSI_CHARSET.
+      // GDI uses the v0 Latin subset for text faces across their supported
+      // code pages, including Eastern European, Greek and Hebrew Arial.
+      // Symbol faces use their own repertoire, and ANSI skips symbol groups.
       0 => {
-        (ratio[0] == 1 && char_set == ANSI_CHARSET) || (ratio[0] == 0 && char_set != ANSI_CHARSET)
+        (ratio[0] == 1 && char_set != SYMBOL_CHARSET) || (ratio[0] == 0 && char_set != ANSI_CHARSET)
       }
       // Version 1 uses 1 for the complete repertoire; 0 is additionally
       // available to ANSI_CHARSET consumers.

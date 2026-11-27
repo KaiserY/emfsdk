@@ -32,23 +32,19 @@ pub(super) struct CompatibleWidth {
 }
 
 impl CompatibleWidth {
-  pub fn new(points: &[Point<F26Dot6>], advance: Option<F26Dot6>) -> Self {
+  pub fn new(point_count: usize, advance: Option<super::CompatibleAdvance>) -> Self {
     let Some(advance) = advance else {
       return Self::default();
     };
-    let Some(left) = points.len().checked_sub(4) else {
-      return Self::default();
-    };
-    let original_advance = (points[left + 1].x - points[left].x).to_bits();
-    if original_advance == 0 || original_advance == advance.to_bits() {
+    if point_count < 4 || advance.linear.to_bits() == 0 || advance.linear == advance.hinted {
       return Self::default();
     }
     Self {
-      links: vec![None; points.len()],
-      stem_children: vec![None; points.len()],
-      stem_parents: vec![None; points.len()],
-      original_advance,
-      mono_advance: advance.to_bits(),
+      links: vec![None; point_count],
+      stem_children: vec![None; point_count],
+      stem_parents: vec![None; point_count],
+      original_advance: advance.linear.to_bits(),
+      mono_advance: advance.hinted.to_bits(),
       applied: false,
     }
   }

@@ -55,7 +55,7 @@ pub struct Engine<'a> {
 }
 
 pub struct EngineInputs<'a> {
-  pub compatible_advance: Option<F26Dot6>,
+  pub compatible_advance: Option<super::CompatibleAdvance>,
   pub program: ProgramState<'a>,
   pub graphics: RetainedGraphicsState,
   pub definitions: DefinitionState<'a>,
@@ -91,7 +91,7 @@ impl<'a> Engine<'a> {
       Some(glyph.points.len())
     };
     let compatible_width =
-      super::compatible::CompatibleWidth::new(glyph.original, compatible_advance);
+      super::compatible::CompatibleWidth::new(glyph.points.len(), compatible_advance);
     let graphics = GraphicsState {
       compatible_width,
       retained: graphics,

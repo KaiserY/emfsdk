@@ -31,7 +31,7 @@ impl Engine<'_> {
       result = 42;
     }
     // Glyph rotated (selector bit: 1, result bit: 8)
-    if (selector & GLYPH_ROTATED_SELECTOR_BIT) != 0 && self.graphics.is_rotated {
+    if (selector & GLYPH_ROTATED_SELECTOR_BIT) != 0 && self.graphics.target.is_rotated() {
       result |= GLYPH_ROTATED_RESULT_BIT;
     }
     // Glyph stretched (selector bit: 2, result bit: 9)

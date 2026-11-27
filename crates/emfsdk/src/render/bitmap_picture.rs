@@ -1,4 +1,4 @@
-//! Complete EMF+ and opaque covering WMF bitmap pictures, without raster playback.
+//! Complete metafile bitmap pictures with their recorded source samples and placement.
 
 use std::collections::HashMap;
 use std::io::Cursor;
@@ -18,6 +18,125 @@ pub struct MetafileBitmapPicture {
   pub bitmap: MetafileBitmapLayer,
   pub source_size: [u32; 2],
   pub half_pixel_offset: bool,
+}
+
+/// Extract the single full-source SRCCOPY in a classic PowerPoint EMF picture.
+/// PowerPoint maps the recording device onto an inclusive, fractional frame
+/// before cropping the picture. A public WindowsMetafile comment holds a
+/// compatibility copy; the classic EMF bitmap supplies the visible samples.
+pub fn extract_powerpoint_emf_bitmap_picture(
+  data: &[u8],
+  options: RenderOptions,
+) -> Option<MetafileBitmapPicture> {
+  use crate::bitmap::DibColorUsage;
+  use crate::emf::{EmfRecordType, EmrMapMode};
+  use crate::types::PointL;
+  use crate::wmf::WmfTernaryRasterOperationCode;
+
+  if !is_emf(data)
+    || options.suppress_bitmap_layers
+    || options.monochrome_dib_palette_override.is_some()
+  {
+    return None;
+  }
+  let file = EmfMetafileRef::from_bytes(data).ok()?;
+  if !file
+    .records()
+    .any(|r| r.record_kind() == Some(EmfRecordType::StretchDiBits))
+  {
+    return None;
+  }
+  let mut extents = super::emf_mapping::Extents {
+    mode: EmrMapMode::Text,
+    window: [1; 2],
+    viewport: [1; 2],
+  };
+  let mut window = PointL::default();
+  let mut viewport = PointL::default();
+  let mut bitmap = None;
+  for record in file.records() {
+    if record.emf_plus_payload().is_some() {
+      return None;
+    }
+    match record.parse_data().ok()? {
+      EmfRecordData::SetMapMode(_)
+      | EmfRecordData::SetWindowExtEx(_)
+      | EmfRecordData::SetViewportExtEx(_)
+      | EmfRecordData::ScaleWindowExtEx(_)
+      | EmfRecordData::ScaleViewportExtEx(_) => {
+        extents = extents.record_payload(data, record.record_type, record.data);
+      }
+      EmfRecordData::SetWindowOrgEx(value) => window = value.origin,
+      EmfRecordData::SetViewportOrgEx(value) => viewport = value.origin,
+      EmfRecordData::StretchDiBits(value)
+        if bitmap.is_none()
+          && value.raster_operation_code() == WmfTernaryRasterOperationCode::SRCCOPY
+          && value.color_usage_kind() == Some(DibColorUsage::RgbColors)
+          && value.source.x == 0
+          && value.source.y == 0 =>
+      {
+        bitmap = Some((value, extents, window, viewport));
+      }
+      EmfRecordData::Header(_)
+      | EmfRecordData::Eof(_)
+      | EmfRecordData::SelectObject(_)
+      | EmfRecordData::SelectPalette(_)
+      | EmfRecordData::SetStretchBltMode(_)
+      | EmfRecordData::Comment(EmrComment::Public {
+        comment:
+          EmrPublicComment::WindowsMetafile(_)
+          | EmrPublicComment::BeginGroup(_)
+          | EmrPublicComment::EndGroup,
+        ..
+      }) => {}
+      EmfRecordData::ExtSelectClipRgn(region)
+        if super::emf_mapping::copied_rectangle(&region) == Some(None) => {}
+      _ => return None,
+    }
+  }
+  let (value, extents, window, viewport) = bitmap?;
+  let [origin_x, origin_y, frame_w, frame_h] = super::metafile_image_bounds(data)?.source;
+  let (sx, sy) = super::emf_window_viewport_scale(
+    extents.mode,
+    extents.window[0],
+    extents.window[1],
+    extents.viewport[0],
+    extents.viewport[1],
+  );
+  let width = value.dest_size.cx as f32 * sx / frame_w;
+  let height = value.dest_size.cy as f32 * sy / frame_h;
+  if width <= 0.0 || height <= 0.0 {
+    return None;
+  }
+  let dib = value.bitmap.device_independent_bitmap().ok()?;
+  let source_size = [
+    u32::try_from(value.source.width).ok()?,
+    u32::try_from(value.source.height).ok()?,
+  ];
+  if source_size
+    != [
+      dib.info.header.width().unsigned_abs(),
+      dib.info.header.height().unsigned_abs(),
+    ]
+  {
+    return None;
+  }
+  let pixels =
+    super::device_independent_bitmap_to_rgb(&dib, DibColorUsage::RgbColors, None).ok()??;
+  Some(MetafileBitmapPicture {
+    bitmap: MetafileBitmapLayer {
+      data: super::rgb_to_png(&pixels.rgb, source_size[0], source_size[1]).ok()?,
+      content_type: "image/png",
+      x: (viewport.x as f32 + (value.dest.x as f32 - window.x as f32) * sx - origin_x) / frame_w,
+      y: (viewport.y as f32 + (value.dest.y as f32 - window.y as f32) * sy - origin_y) / frame_h,
+      width,
+      height,
+      flip_horizontal: false,
+      flip_vertical: false,
+    },
+    source_size,
+    half_pixel_offset: false,
+  })
 }
 
 /// Extract a complete EMF+ picture or one overscanning opaque full-source WMF bitmap.

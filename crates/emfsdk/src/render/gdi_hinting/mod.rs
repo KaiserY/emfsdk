@@ -21,14 +21,44 @@ use skrifa::{
 };
 use std::{collections::HashMap, sync::Arc};
 
+/// Orientation reported to TrueType bytecode by the Windows font scaler.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum FontOrientation {
+  #[default]
+  Horizontal,
+  Vertical,
+  Oblique,
+}
+
+impl FontOrientation {
+  pub(super) fn from_device_rotation(degrees: f32, ppem: f32) -> Self {
+    // Native GETINFO readback at 12–67 ppem: a transformed em component
+    // smaller than 1/16 device pixel is still treated as axis-aligned.
+    let (sin, cos) = f64::from(degrees.rem_euclid(360.0)).to_radians().sin_cos();
+    let ppem = f64::from(ppem);
+    if sin.abs() * ppem < 1.0 / 16.0 {
+      Self::Horizontal
+    } else if cos.abs() * ppem < 1.0 / 16.0 {
+      Self::Vertical
+    } else {
+      Self::Oblique
+    }
+  }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 struct Target {
+  orientation: FontOrientation,
   gdi: bool,
   monochrome: bool,
   symmetric: bool,
   compatible_widths: bool,
 }
 impl Target {
+  fn is_rotated(self) -> bool {
+    self.orientation == FontOrientation::Oblique
+  }
+
   fn is_smooth(self) -> bool {
     !self.monochrome
   }
@@ -116,7 +146,13 @@ impl GdiNaturalMetrics {
     let font = FontRef::from_index(&data, face_index).ok()?;
     // DirectWrite GDI Natural reports asymmetric smoothing, integer origin
     // positioning, and natural widths. Raster rendering selects its own mode.
-    let hinting = GdiHinting::new(&font, f32::from(ppem), false, false)?;
+    let hinting = GdiHinting::new(
+      &font,
+      f32::from(ppem),
+      false,
+      false,
+      FontOrientation::Horizontal,
+    )?;
     Some(Self {
       data,
       face_index,
@@ -152,6 +188,8 @@ pub(super) struct GdiHinting {
   instance: hint::HintInstance,
   monochrome: Option<hint::HintInstance>,
   ppem: f32,
+  scale: Fixed,
+  bold_design_units: i32,
 }
 impl GdiHinting {
   pub(super) fn new(
@@ -159,6 +197,7 @@ impl GdiHinting {
     ppem: f32,
     symmetric: bool,
     compatible_widths: bool,
+    orientation: FontOrientation,
   ) -> Option<Self> {
     if !ppem.is_finite() || ppem <= 0.0 || ppem > u16::MAX as f32 {
       return None;
@@ -179,6 +218,7 @@ impl GdiHinting {
     };
     let scale = Fixed::from_bits((ppem * 64.0) as i32) / Fixed::from_bits(i32::from(upem));
     let rounded_ppem = ((scale * Fixed::from_bits(i32::from(upem))).to_bits() + 32) >> 6;
+    let compatible_widths = compatible_widths && orientation == FontOrientation::Horizontal;
     let mut instance = hint::HintInstance::default();
     instance
       .reconfigure(
@@ -186,6 +226,7 @@ impl GdiHinting {
         scale.to_bits(),
         rounded_ppem,
         Target {
+          orientation,
           gdi: true,
           monochrome: false,
           symmetric,
@@ -216,10 +257,17 @@ impl GdiHinting {
       instance,
       monochrome,
       ppem,
+      scale,
+      bold_design_units: i32::from(upem / 50),
     })
   }
 
-  pub(super) fn draw(&self, font: &FontRef<'_>, id: GlyphId) -> Option<TinySkiaPath> {
+  pub(super) fn draw(
+    &self,
+    font: &FontRef<'_>,
+    id: GlyphId,
+    synthetic_bold: bool,
+  ) -> Option<TinySkiaPath> {
     let glyf = font.glyf().ok()?;
     let loca = font.loca(None).ok()?;
     let Glyph::Simple(glyph) = loca.get_glyf(id, &glyf).ok()?? else {
@@ -228,7 +276,7 @@ impl GdiHinting {
     if glyph.instructions().is_empty() {
       return None;
     }
-    let hinted = self.hint_simple(font, id)?;
+    let hinted = self.hint_simple(font, id, synthetic_bold)?;
     path_from_points(
       &hinted.points,
       &hinted.flags,
@@ -267,10 +315,15 @@ impl GdiHinting {
       // parent's hmtx width or run the component at the parent's advance.
       return self.natural_advance(font, metrics_component?.into(), depth + 1);
     }
-    self.hint_simple(font, id).map(|glyph| glyph.advance)
+    self.hint_simple(font, id, false).map(|glyph| glyph.advance)
   }
 
-  fn hint_simple(&self, font: &FontRef<'_>, id: GlyphId) -> Option<HintedGlyph> {
+  fn hint_simple(
+    &self,
+    font: &FontRef<'_>,
+    id: GlyphId,
+    synthetic_bold: bool,
+  ) -> Option<HintedGlyph> {
     let glyf = font.glyf().ok()?;
     let loca = font.loca(None).ok()?;
     let glyph = loca.get_glyf(id, &glyf).ok()?;
@@ -372,8 +425,23 @@ impl GdiHinting {
         )
         .ok()?;
       if mono {
-        // Keep F26.6 precision: public drawn metrics round to whole pixels.
-        compatible_advance = Some(scaled[count + 1].x - scaled[count].x);
+        // The small-font simulation adds one device pixel to the hinted
+        // advance. In design space it adds 1/50 em, truncated to whole font
+        // units *before* scaling the combined advance. Native coordinate
+        // readback distinguishes these two quantities at the IUP[X] step.
+        let hinted = scaled[count + 1].x - scaled[count].x;
+        compatible_advance = Some(if synthetic_bold {
+          let design = unscaled[count + 1].x - unscaled[count].x + self.bold_design_units;
+          hint::CompatibleAdvance {
+            linear: F26Dot6::from_bits((self.scale * Fixed::from_bits(design)).to_bits()),
+            hinted: hinted + F26Dot6::ONE,
+          }
+        } else {
+          hint::CompatibleAdvance {
+            linear: unhinted[count + 1].x - unhinted[count].x,
+            hinted,
+          }
+        });
       }
     }
     let advance = scaled[count + 1].x - scaled[count].x;
@@ -445,17 +513,37 @@ mod tests {
   use super::*;
 
   #[test]
+  fn gdi_orientation_uses_the_transformed_em_for_near_axis_angles() {
+    use FontOrientation::*;
+    for (angle, ppem, expected) in [
+      (0.1, 33.0, Horizontal),
+      (0.1, 39.0, Oblique),
+      (0.2, 12.0, Horizontal),
+      (0.3, 12.0, Oblique),
+      (89.9, 33.0, Vertical),
+      (89.9, 39.0, Oblique),
+      (-90.0, 39.0, Vertical),
+      (180.0, 39.0, Horizontal),
+      (225.0, 39.0, Oblique),
+    ] {
+      assert_eq!(FontOrientation::from_device_rotation(angle, ppem), expected);
+    }
+  }
+
+  #[test]
   #[ignore]
   fn dump_external_gdi_hint_points() {
     use std::fmt::Write;
     let data = std::fs::read(std::env::var("EMFSDK_HINT_FONT").unwrap()).unwrap();
     let font = FontRef::new(&data).unwrap();
     let ppem: f32 = std::env::var("EMFSDK_HINT_PPEM").unwrap().parse().unwrap();
-    let hinting = GdiHinting::new(&font, ppem, false, true).unwrap();
+    let hinting = GdiHinting::new(&font, ppem, false, true, FontOrientation::Horizontal).unwrap();
     let mut output = String::new();
     for glyph in std::env::var("EMFSDK_HINT_GLYPHS").unwrap().split(',') {
       let glyph: u32 = glyph.parse().unwrap();
-      let hinted = hinting.hint_simple(&font, GlyphId::new(glyph)).unwrap();
+      let hinted = hinting
+        .hint_simple(&font, GlyphId::new(glyph), false)
+        .unwrap();
       for (index, point) in hinted.points.iter().enumerate() {
         writeln!(
           output,
@@ -604,8 +692,15 @@ mod tests {
         .charmap()
         .map(char::from_u32(0xe000 + values[0] as u32).unwrap())
         .unwrap();
-      let hinting = GdiHinting::new(&face, 64.0, false, values[1] == 5).unwrap();
-      let path = hinting.draw(&face, glyph).unwrap();
+      let hinting = GdiHinting::new(
+        &face,
+        64.0,
+        false,
+        values[1] == 5,
+        FontOrientation::Horizontal,
+      )
+      .unwrap();
+      let path = hinting.draw(&face, glyph, false).unwrap();
       // Each owned program encodes its final X coordinate into a one-pixel
       // vertical marker. The expected marker was read from native GDI pixels.
       assert_eq!(
@@ -626,6 +721,50 @@ mod tests {
       include_bytes!("../testdata/cleartype-compatible-widths.ttf"),
       include_str!("../testdata/cleartype-compatible-widths.txt"),
     );
+  }
+
+  #[test]
+  fn synthetic_bold_compatible_width_matches_gdi_coordinate_readback() {
+    let face = FontRef::new(include_bytes!(
+      "../testdata/cleartype-compatible-widths.ttf"
+    ))
+    .unwrap();
+    // This glyph links its first point to the right phantom and then runs IUP[X].
+    let id = face.charmap().map('\u{e002}').unwrap();
+    for (ppem, regular, bold, natural) in [
+      (9_u16, 56, 94, 41),
+      (14, 52, 91, 65),
+      (20, 114, 143, 96),
+      (27, 107, 135, 127),
+      (28, 108, 136, 134),
+      (29, 106, 134, 137),
+      (36, 163, 178, 168),
+      (42, 226, 229, 200),
+      (48, 220, 224, 227),
+      (49, 216, 220, 229),
+      (50, 219, 222, 237),
+    ] {
+      for (compatible, simulated, expected) in [
+        (true, false, regular),
+        (true, true, bold),
+        (false, true, natural),
+      ] {
+        let hinting = GdiHinting::new(
+          &face,
+          f32::from(ppem),
+          true,
+          compatible,
+          FontOrientation::Horizontal,
+        )
+        .unwrap();
+        let path = hinting.draw(&face, id, simulated).unwrap();
+        assert_eq!(
+          (path.points()[0].x * 64.0) as i32,
+          expected,
+          "{ppem} ppem, compatible {compatible}, simulated {simulated}"
+        );
+      }
+    }
   }
 
   #[test]
@@ -657,8 +796,9 @@ mod tests {
         .charmap()
         .map(char::from_u32(0xe000 + index).unwrap())
         .unwrap();
-      let hinting = GdiHinting::new(&face, 64.0, true, quality == 5).unwrap();
-      let path = hinting.draw(&face, id).unwrap();
+      let hinting =
+        GdiHinting::new(&face, 64.0, true, quality == 5, FontOrientation::Horizontal).unwrap();
+      let path = hinting.draw(&face, id, false).unwrap();
       let actual: Vec<i32> = path.points()[..8]
         .iter()
         .map(|p| (p.x * 64.0) as i32)

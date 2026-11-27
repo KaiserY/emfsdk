@@ -14,8 +14,10 @@ adapter without modifying fonts, dependency sources, or the upstream checkout.
 Differences from the upstream interpreter:
 
 - `GETINFO` reports the observed Windows interpreter version (42), integer
-  origin positioning, quality-dependent compatible widths, and the selected
-  symmetric smoothing mode.
+  origin positioning, the selected symmetric smoothing mode, and rotation for
+  oblique glyphs. Horizontal baselines can request compatible widths. Vertical
+  and oblique ClearType use natural widths. A transformed em component below
+  1/16 device pixel is axis-aligned in the Windows readback.
 - Ordinary X movements run; delta instructions retain compatibility filtering.
 - Projections with a nonzero X component use a 1/16-pixel grid during glyph
   execution, including diagonal projections and vertical freedom vectors.

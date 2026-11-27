@@ -618,7 +618,7 @@ impl Engine<'_> {
       0 => self.graphics.scan_control = false,
       _ => {
         let ppem = self.graphics.ppem;
-        let is_rotated = self.graphics.is_rotated;
+        let is_rotated = self.graphics.target.is_rotated();
         let is_stretched = self.graphics.is_stretched;
         let scan_control = &mut self.graphics.scan_control;
         // Bits 8-13 are used to turn on scan_control in cases where

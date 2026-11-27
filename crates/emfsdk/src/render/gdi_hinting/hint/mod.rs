@@ -27,10 +27,17 @@ use skrifa::raw::{
 
 pub use instance::HintInstance;
 
+/// Advances compared by IUP[X] in the GDI compatible-width pass.
+#[derive(Clone, Copy)]
+pub struct CompatibleAdvance {
+  pub linear: F26Dot6,
+  pub hinted: F26Dot6,
+}
+
 /// Outline data that is passed to the hinter.
 pub struct HintOutline<'a> {
   pub glyph_id: GlyphId,
-  pub compatible_advance: Option<F26Dot6>,
+  pub compatible_advance: Option<CompatibleAdvance>,
   pub unscaled: &'a [Point<i32>],
   pub scaled: &'a mut [Point<F26Dot6>],
   pub original_scaled: &'a mut [Point<F26Dot6>],

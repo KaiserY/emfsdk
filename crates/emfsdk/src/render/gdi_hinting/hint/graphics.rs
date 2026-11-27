@@ -314,8 +314,6 @@ pub struct RetainedGraphicsState {
   pub scale: i32,
   /// The nominal pixels per em value for the current instance.
   pub ppem: i32,
-  /// True if a rotation is being applied.
-  pub is_rotated: bool,
   /// True if a non-uniform scale is being applied.
   pub is_stretched: bool,
 }
@@ -351,7 +349,6 @@ impl Default for RetainedGraphicsState {
       target: Default::default(),
       scale: 0,
       ppem: 0,
-      is_rotated: false,
       is_stretched: false,
     }
   }
