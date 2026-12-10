@@ -1,4 +1,4 @@
-//! Word's fixed-output pen adapter, separate from GDI raster realization.
+//! Office's fixed-output pen adapter, separate from GDI raster realization.
 //!
 //! Native opposite controls and the observed MSO pen-conversion call path
 //! establish three independent owners: logical pen width, the 0.14pt output
@@ -120,7 +120,9 @@ struct Stroke {
 fn stroke(interpreter: &mut VectorInterpreter) -> Option<Option<Stroke>> {
   let pen = match interpreter.graphics.pen {
     VectorPen::Null => return Some(None),
-    VectorPen::Unsupported | VectorPen::WmfLogical { .. } => return None,
+    VectorPen::Unsupported | VectorPen::WmfLogical { .. } | VectorPen::DottedCosmetic(_) => {
+      return None;
+    }
     VectorPen::SolidCosmetic(color) => Pen {
       color,
       width: 1,
@@ -166,7 +168,9 @@ pub(super) fn line(interpreter: &mut VectorInterpreter, start: EmfPoint, end: Em
   let Some(mut stroke) = stroke else {
     return true;
   };
-  let centered = stroke.cosmetic_line && stroke.cap == MetafileVectorLineCap::Flat;
+  let centered = stroke.cosmetic_line
+    && stroke.cap == MetafileVectorLineCap::Flat
+    && !interpreter.office_emf_picture_frame;
   let end = if centered {
     // Locate only the last logical GDI pixel, before the picture mapping.
     // The existing exact diamond-exit rule supplies its excluded endpoint.
@@ -180,13 +184,17 @@ pub(super) fn line(interpreter: &mut VectorInterpreter, start: EmfPoint, end: Em
     end
   };
   let mapping = interpreter.graphics.mapping;
-  let (Some(start), Some(end)) = (
-    mapping.map_device_point(start, centered),
-    mapping.map_device_point(end, centered),
-  ) else {
+  let map = |point| {
+    if interpreter.office_emf_picture_frame {
+      mapping.map_point(point)
+    } else {
+      mapping.map_device_point(point, centered)
+    }
+  };
+  let (Some(start), Some(end)) = (map(start), map(end)) else {
     return false;
   };
-  emit(interpreter, vec![start, end], stroke, false)
+  emit(interpreter, vec![vec![start, end]], stroke, false)
 }
 
 pub(super) fn line_endpoint(start: EmfPoint, end: EmfPoint) -> Option<EmfPoint> {
@@ -240,7 +248,13 @@ pub(super) fn rectangle(interpreter: &mut VectorInterpreter, rect: crate::types:
     },
   ]
   .into_iter()
-  .map(|p| mapping.map_device_point(p, false))
+  .map(|p| {
+    if interpreter.office_emf_picture_frame {
+      mapping.map_point(p)
+    } else {
+      mapping.map_device_point(p, false)
+    }
+  })
   .collect::<Option<Vec<_>>>() else {
     return false;
   };
@@ -258,12 +272,21 @@ pub(super) fn rectangle(interpreter: &mut VectorInterpreter, rect: crate::types:
       excluded_clip: interpreter.graphics.excluded_clip,
     });
   }
-  stroke.is_none_or(|stroke| emit(interpreter, points, stroke, true))
+  stroke.is_none_or(|stroke| emit(interpreter, vec![points], stroke, true))
+}
+
+pub(super) fn mapped_stroke(
+  interpreter: &mut VectorInterpreter,
+  subpaths: Vec<Vec<MetafileVectorPoint>>,
+  closed: bool,
+) -> bool {
+  stroke(interpreter)
+    .is_some_and(|stroke| stroke.is_none_or(|stroke| emit(interpreter, subpaths, stroke, closed)))
 }
 
 fn emit(
   interpreter: &mut VectorInterpreter,
-  points: Vec<MetafileVectorPoint>,
+  subpaths: Vec<Vec<MetafileVectorPoint>>,
   stroke: Stroke,
   closed: bool,
 ) -> bool {
@@ -271,10 +294,11 @@ fn emit(
     return false;
   };
   drawing.push(MetafileVectorDraw::Stroke {
-    subpaths: vec![points],
+    subpaths,
     color: stroke.color,
     width: stroke.width,
     line_cap: stroke.cap,
+    dotted: false,
     interior_clip: None,
     closed,
     clip: interpreter.graphics.clip,

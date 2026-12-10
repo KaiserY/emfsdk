@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use crate::common::SdkEnumValue;
 use crate::emf::{
   EmfMetafileRef, EmfRecordData, EmrComment, EmrMapMode, EmrPenEndCap, EmrPenJoin, EmrPenLineStyle,
-  EmrPenType, ExtTextOutOptions,
+  EmrPenType, EmrPublicComment, ExtTextOutOptions,
 };
 use crate::emfplus::{EmfPlusRecordData, EmfPlusRecordType, EmfPlusUnitType};
 use crate::types::{ColorRef, PointL, RectL};
@@ -146,22 +146,49 @@ fn contains(outer: Bounds, inner: Bounds) -> bool {
 }
 
 pub(super) fn can_lift(data: &[u8], word_minimum: Option<f32>, logical_font_metrics: bool) -> bool {
-  analyze(data, word_minimum, logical_font_metrics, None).unwrap_or(false)
+  analyze(
+    data,
+    word_minimum,
+    logical_font_metrics,
+    TextOrder::Independent,
+  )
+  .unwrap_or(false)
 }
 
 /// IntersectClipRect records materialized by the PowerPoint OLE exporter.
 pub(super) fn powerpoint_text_clips(data: &[u8], logical_font_metrics: bool) -> Option<Vec<usize>> {
   let mut clips = Vec::new();
-  analyze(data, None, logical_font_metrics, Some(&mut clips))?.then_some(clips)
+  analyze(
+    data,
+    None,
+    logical_font_metrics,
+    TextOrder::Classic(&mut clips),
+  )?
+  .then_some(clips)
+}
+
+pub(super) fn can_lift_powerpoint_plus_text(data: &[u8], logical_font_metrics: bool) -> bool {
+  analyze(data, None, logical_font_metrics, TextOrder::Plus).unwrap_or(false)
+}
+
+enum TextOrder<'a> {
+  Independent,
+  Classic(&'a mut Vec<usize>),
+  Plus,
 }
 
 fn analyze(
   data: &[u8],
   word_minimum: Option<f32>,
   logical_font_metrics: bool,
-  mut powerpoint_clips: Option<&mut Vec<usize>>,
+  order: TextOrder<'_>,
 ) -> Option<bool> {
-  let ordered = powerpoint_clips.is_some();
+  let ordered = !matches!(order, TextOrder::Independent);
+  let plus = matches!(order, TextOrder::Plus);
+  let mut powerpoint_clips = match order {
+    TextOrder::Classic(clips) => Some(clips),
+    _ => None,
+  };
   let mut committed_clips = 0;
   let metafile = EmfMetafileRef::from_bytes(data).ok()?;
   let mut dc = Dc::default();
@@ -172,6 +199,9 @@ fn analyze(
   let mut emf_plus = false;
   let mut get_dc = false;
   for (index, record) in metafile.records().enumerate() {
+    if super::is_empty_emf_spool_comment(record) {
+      continue;
+    }
     let parsed = record.parse_data().ok()?;
     if let EmfRecordData::Comment(EmrComment::EmfPlus { records, .. }) = &parsed {
       // MS-EMFPLUS 1.3 and 2.3.3.2: only GetDC's classical interval is
@@ -187,7 +217,13 @@ fn analyze(
             get_dc = true;
             dc = Dc::default();
             saved.clear();
+            if plus {
+              objects.clear();
+            }
           }
+          // The ordered EMF+ replay validates graphics separately. The
+          // classical text collector only needs the GetDC transitions.
+          _ if plus => {}
           EmfPlusRecordType::SetPageTransform => {
             let EmfPlusRecordData::SetPageTransform(page) = record.parse_data().ok()? else {
               return Some(false);
@@ -227,6 +263,14 @@ fn analyze(
       if matches!(parsed, EmfRecordData::Header(_) | EmfRecordData::Eof(_)) {
         continue;
       }
+      if plus
+        && !matches!(
+          parsed,
+          EmfRecordData::ExtTextOutA(_) | EmfRecordData::ExtTextOutW(_)
+        )
+      {
+        continue;
+      }
       // The semantic extractor does not currently discard Dual fallback
       // strings. Keep those streams entirely on their established path.
       return Some(false);
@@ -234,6 +278,19 @@ fn analyze(
     let mut painted = Vec::new();
     match parsed {
       EmfRecordData::Header(_) | EmfRecordData::Eof(_) => {}
+      // The embedded original WMF accompanies the EMF for down-level readers.
+      // Its records are not part of the classic EMF playback stream.
+      EmfRecordData::Comment(EmrComment::Public {
+        comment:
+          EmrPublicComment::WindowsMetafile(_)
+          | EmrPublicComment::BeginGroup(_)
+          | EmrPublicComment::EndGroup,
+        ..
+      }) if ordered => {}
+      // MS-EMF §2.3.3 treats unregistered comment identifiers as private
+      // data. PowerPoint's MS Graph group markers have no GDI paint.
+      EmfRecordData::Comment(EmrComment::PrivateData { .. } | EmrComment::Raw { .. })
+        if ordered => {}
       EmfRecordData::SetMapMode(_)
       | EmfRecordData::SetWindowExtEx(_)
       | EmfRecordData::SetViewportExtEx(_)
@@ -248,6 +305,14 @@ fn analyze(
         dc.viewport_origin = [value.origin.x, value.origin.y]
       }
       EmfRecordData::SetRop2(value) if value.rop2_mode == 13 => {}
+      EmfRecordData::SetArcDirection(_) | EmfRecordData::SetStretchBltMode(_) if ordered => {}
+      EmfRecordData::SetMetaRgn if plus && dc.clip.is_none() => {}
+      EmfRecordData::SetLayout(value) if plus && value.layout_mode == 0 => {}
+      EmfRecordData::SetBrushOrgEx(_)
+      | EmfRecordData::SetMiterLimit(_)
+      | EmfRecordData::SetWorldTransform(_)
+      | EmfRecordData::ModifyWorldTransform(_)
+        if plus => {}
       EmfRecordData::SetPolyFillMode(_)
       | EmfRecordData::SelectPalette(_)
       | EmfRecordData::RealizePalette => {}
@@ -267,6 +332,11 @@ fn analyze(
         } else {
           bounds
         });
+      }
+      EmfRecordData::ExcludeClipRect(_) => {
+        // The exporter materializes the intersection as the outer region of
+        // the exclusion. Ordered replay validates the region and its paints.
+        committed_clips = powerpoint_clips.as_ref()?.len();
       }
       EmfRecordData::ExtSelectClipRgn(value) => {
         let region = super::emf_mapping::copied_rectangle(&value)?;
@@ -288,7 +358,7 @@ fn analyze(
           && matches!(value.text_alignment_mode & 0x18, 0 | 8 | 24) => {}
       EmfRecordData::SetBkMode(value) => dc.opaque = value.background_mode == 2,
       EmfRecordData::SetBkColor(value) => dc.background = value.color,
-      EmfRecordData::SaveDc if ordered && dc.clip.is_some() => {
+      EmfRecordData::SaveDc if powerpoint_clips.is_some() && dc.clip.is_some() => {
         // An inherited region can span several nested drawing groups. This
         // route handles independent clip ranges within each saved DC.
         return Some(false);
@@ -302,15 +372,14 @@ fn analyze(
       }
       EmfRecordData::ExtCreateFontIndirectW(value) => {
         let font = value.font.log_font()?;
+        let face_bytes = font.face_name.encoded_bytes().ok()?;
+        let face = crate::SdkEncoding::Utf16Le
+          .decode(super::logfont_face_name_bytes(&face_bytes))
+          .ok()?;
         if font.height == 0
           || (font.height > 0 && !logical_font_metrics)
-          || font
-            .face_name
-            .as_str()
-            .ok()?
-            .trim_end_matches('\0')
-            .is_empty()
-          || font.width != 0
+          || face.is_empty()
+          || (font.width != 0 && !(ordered && logical_font_metrics))
           || font.underline != 0
           || font.strike_out != 0
         {
@@ -410,9 +479,14 @@ fn analyze(
       // Their ink cannot cross a text record when playback order is retained.
       EmfRecordData::LineTo(_)
       | EmfRecordData::Rectangle(_)
+      | EmfRecordData::Arc(_)
+      | EmfRecordData::Ellipse(_)
       | EmfRecordData::Polygon16(_)
+      | EmfRecordData::Polyline(_)
       | EmfRecordData::Polyline16(_)
+      | EmfRecordData::AlphaBlend(_)
       | EmfRecordData::BitBlt(_)
+      | EmfRecordData::StretchDiBits(_)
         if ordered =>
       {
         continue;
@@ -513,7 +587,7 @@ fn analyze(
         // carried by the semantic extractor; keep those on raster replay.
         if value.text.options.contains(ExtTextOutOptions::CLIPPED) {
           let rect = value.text.rectangle?;
-          if !contains(dc.rectangle(rect), bounds) {
+          if plus || !contains(dc.rectangle(rect), bounds) {
             return Some(false);
           }
         }
@@ -568,5 +642,9 @@ fn analyze(
   if let Some(clips) = powerpoint_clips {
     clips.truncate(committed_clips);
   }
-  Some(ordered || !text_bounds.is_empty())
+  Some(if plus {
+    emf_plus
+  } else {
+    ordered || !text_bounds.is_empty()
+  })
 }

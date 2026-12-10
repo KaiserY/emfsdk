@@ -26,7 +26,7 @@ impl SdkEncoding {
     }
   }
 
-  fn encoding_rs(self) -> Result<&'static Encoding> {
+  pub(crate) fn encoding_rs(self) -> Result<&'static Encoding> {
     match self {
       Self::Utf8 => Ok(UTF_8),
       Self::Utf16Le => Ok(UTF_16LE),

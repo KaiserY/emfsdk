@@ -12,21 +12,26 @@ use std::collections::HashMap;
 
 use crate::common::SdkEnumValue;
 use crate::emf::{
-  EmfMetafileRef, EmfRecordData, EmrComment, EmrMapMode, EmrModifyWorldTransformMode,
-  EmrPenLineStyle, EmrPenType, EmrPolygonFillMode, EmrPublicComment, EmrStockObject,
+  EmfMetafileRef, EmfRecordData, EmfRecordType, EmrArc, EmrArcDirection, EmrComment, EmrMapMode,
+  EmrModifyWorldTransformMode, EmrPenLineStyle, EmrPenType, EmrPolygonFillMode, EmrPublicComment,
+  EmrStockObject,
 };
 use crate::emfplus::EmfPlusRecordData;
-use crate::types::{ColorRef, PointL, PointS, XForm};
+use crate::types::{ColorRef, PointL, PointS, RectL, SizeL};
 use crate::wmf::{
   WmfBinaryRasterOperation, WmfBrushStyle, WmfMapMode, WmfMetafileRef, WmfPenLineStyle,
   WmfPolyFillMode, WmfRecordData, WmfTernaryRasterOperationCode,
 };
 
 use super::{
-  EmfPoint, EmfTransform, RenderError, RenderOptions, RenderResult, emf_gdiplus_playback_geometry,
-  is_emf, looks_like_metafile, nonzero_mapping_extent, scale_wmf_extent, wmf_initial_window,
+  EmfPoint, EmfTransform, MetafileTextRun, RenderError, RenderOptions, RenderResult,
+  emf_gdiplus_playback_geometry, extract_wmf_text_runs, is_emf, link_powerpoint_wmf_fonts,
+  looks_like_metafile, nonzero_mapping_extent, scale_wmf_extent, wmf_initial_window,
+  xform_to_transform,
 };
 
+mod ellipse;
+mod emf_plus;
 mod word_pen;
 
 /// The polygon fill rule active when a metafile path was recorded.
@@ -81,7 +86,7 @@ pub enum MetafileVectorLineCap {
   Square,
 }
 
-/// An ordered classic GDI operation, including its device-space clipping.
+/// An ordered metafile operation, including its device-space clipping.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MetafileVectorDraw {
   Fill {
@@ -93,9 +98,11 @@ pub enum MetafileVectorDraw {
   Stroke {
     subpaths: Vec<Vec<MetafileVectorPoint>>,
     color: [u8; 3],
-    /// One cosmetic device pixel along the two normalized playback axes.
+    /// Pen diameter along the two normalized playback axes.
     width: [f32; 2],
     line_cap: MetafileVectorLineCap,
+    /// Alternate one pen width of ink with one pen width of space.
+    dotted: bool,
     closed: bool,
     /// Clip a doubled inside-frame outline to the interiors of its subpaths.
     interior_clip: Option<MetafileVectorFillRule>,
@@ -103,6 +110,23 @@ pub enum MetafileVectorDraw {
     /// A rectangular hole inside the DC clip.
     excluded_clip: Option<[f32; 4]>,
   },
+  Curve {
+    path: tiny_skia::Path,
+    fill: Option<[u8; 3]>,
+    stroke: Option<MetafileCurveStroke>,
+    clip: Option<[f32; 4]>,
+  },
+  Bitmap {
+    picture: super::MetafileBitmapPicture,
+    clip: Option<[f32; 4]>,
+  },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MetafileCurveStroke {
+  pub color: [u8; 3],
+  /// Pen diameter along the two normalized playback axes.
+  pub width: [f32; 2],
 }
 
 /// A complete classic solid-brush/cosmetic-pen fixed-output drawing.
@@ -128,7 +152,21 @@ pub struct MetafileTextPlacement {
   pub clip: Option<[f32; 4]>,
 }
 
-/// Consecutive vector operations or a source bitmap in WMF playback order.
+pub struct PowerPointEmbeddedWmfDrawing {
+  /// Origin and extent in the enclosing EMF+ picture's normalized coordinates.
+  pub bounds: [f32; 4],
+  pub logical_size: [u32; 2],
+  pub drawing: MetafileTextDrawing,
+  pub runs: Vec<MetafileTextRun>,
+}
+
+struct EmbeddedWmf {
+  data: Vec<u8>,
+  bounds: [f32; 4],
+  logical_size: [u32; 2],
+}
+
+/// Consecutive vector operations or a source bitmap in metafile playback order.
 #[derive(Clone, Debug, PartialEq)]
 pub enum MetafilePictureLayer {
   Drawing(MetafileVectorDrawing),
@@ -179,11 +217,59 @@ pub fn extract_word_wmf_picture_layers(
   else {
     return Ok(None);
   };
-  flush_wmf_drawing(&mut interpreter, &mut layers);
+  flush_picture_drawing(&mut interpreter, &mut layers);
   Ok(Some(layers))
 }
 
-fn flush_wmf_drawing(interpreter: &mut VectorInterpreter, layers: &mut Vec<MetafilePictureLayer>) {
+/// Preserve classic EMF vectors and opaque full-source SRCCOPY bitmaps in
+/// playback order on the fractional reference-device frame.
+pub fn extract_classic_emf_picture_layers(
+  data: &[u8],
+  options: RenderOptions,
+) -> RenderResult<Option<Vec<MetafilePictureLayer>>> {
+  if !is_emf(data)
+    || options.suppress_bitmap_layers
+    || options.suppress_text
+    || options.suppress_solid_pattern_rects
+    || options.monochrome_dib_palette_override.is_some()
+  {
+    return Ok(None);
+  }
+  let file =
+    EmfMetafileRef::from_bytes(data).map_err(|error| RenderError::from(error.to_string()))?;
+  if !file
+    .records()
+    .any(|record| record.record_kind() == Some(EmfRecordType::StretchDiBits))
+  {
+    return Ok(None);
+  }
+  let mut layers = Vec::new();
+  let Some(mut interpreter) =
+    extract_emf_interpreter(data, options, EmfVectorMode::Picture, Some(&mut layers))
+      .map_err(RenderError::from)?
+  else {
+    return Ok(None);
+  };
+  flush_picture_drawing(&mut interpreter, &mut layers);
+  for layer in &mut layers {
+    if let MetafilePictureLayer::Drawing(drawing) = layer {
+      for operation in &mut drawing.operations {
+        let (MetafileVectorDraw::Fill { clip, .. }
+        | MetafileVectorDraw::Stroke { clip, .. }
+        | MetafileVectorDraw::Curve { clip, .. }
+        | MetafileVectorDraw::Bitmap { clip, .. }) = operation;
+        let [left, top, right, bottom] = clip.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+        *clip = Some([left.max(0.0), top.max(0.0), right.min(1.0), bottom.min(1.0)]);
+      }
+    }
+  }
+  Ok(Some(layers))
+}
+
+fn flush_picture_drawing(
+  interpreter: &mut VectorInterpreter,
+  layers: &mut Vec<MetafilePictureLayer>,
+) {
   if let Some(operations) = &mut interpreter.drawing
     && !operations.is_empty()
   {
@@ -232,11 +318,7 @@ pub fn extract_metafile_vector_drawing_with_options(
           WmfVectorMode::Drawing
         };
         extract_wmf_interpreter(data, options, mode, None)
-          .map(|interpreter| {
-            interpreter.map(|interpreter| MetafileVectorDrawing {
-              operations: interpreter.drawing.unwrap_or_default(),
-            })
-          })
+          .map(|interpreter| interpreter.map(VectorInterpreter::into_drawing))
           .map_err(RenderError::from)
       } else {
         Ok(None)
@@ -244,12 +326,25 @@ pub fn extract_metafile_vector_drawing_with_options(
     };
     &embedded.data
   };
-  extract_emf_interpreter(data, options, EmfVectorMode::Drawing)
-    .map(|interpreter| {
-      interpreter.map(|interpreter| MetafileVectorDrawing {
-        operations: interpreter.drawing.unwrap_or_default(),
-      })
-    })
+  extract_emf_interpreter(data, options, EmfVectorMode::Drawing, None)
+    .map(|interpreter| interpreter.map(VectorInterpreter::into_drawing))
+    .map_err(RenderError::from)
+}
+
+/// Recover the complete vector paint of a standalone PowerPoint WMF picture.
+pub fn extract_powerpoint_wmf_picture_drawing(
+  data: &[u8],
+  options: RenderOptions,
+) -> RenderResult<Option<MetafileVectorDrawing>> {
+  if !crate::wmf::looks_like_wmf(data)
+    || crate::wmf::embedded_enhanced_metafile(data)
+      .map_err(|error| RenderError::from(error.to_string()))?
+      .is_some()
+  {
+    return Ok(None);
+  }
+  extract_wmf_interpreter(data, options, WmfVectorMode::PowerPointPicture, None)
+    .map(|interpreter| interpreter.map(VectorInterpreter::into_drawing))
     .map_err(RenderError::from)
 }
 
@@ -369,6 +464,37 @@ pub fn extract_metafile_vector_scene_with_options(
   Ok(fills.map(|fills| MetafileVectorScene { fills }))
 }
 
+/// Returns a placeable WMF's normalized solid fills and the sampling scale
+/// for the image effect's transparent printer bitmap.
+pub fn extract_wmf_effect_vector_scene(
+  data: &[u8],
+  options: RenderOptions,
+  destination: [u32; 2],
+) -> RenderResult<Option<(MetafileVectorScene, [f32; 2])>> {
+  let Ok(metafile) = WmfMetafileRef::from_bytes(data) else {
+    return Ok(None);
+  };
+  if metafile.placeable_header.is_none()
+    || options.wmf_conversion_profile.is_none()
+    || !matches!(crate::wmf::embedded_enhanced_metafile(data), Ok(None))
+  {
+    return Ok(None);
+  }
+  let mapping = VectorMapping::wmf(&metafile, options);
+  // GDI+ addresses both the source and destination by their terminal
+  // sample centers when drawing to a bitmap. The vector scene retains
+  // normalized coordinates over the full inclusive source extent.
+  let scale = |source: f32, target: u32| {
+    source * target.saturating_sub(1).max(1) as f32 / (source - 1.0).max(1.0)
+  };
+  let playback_scale = [
+    scale(mapping.surface_width, destination[0]),
+    scale(mapping.surface_height, destination[1]),
+  ];
+  extract_metafile_vector_scene_with_options(data, None, options)
+    .map(|scene| scene.map(|scene| (scene, playback_scale)))
+}
+
 /// Extract a complete solid-fill stream, including classic EMF path brackets.
 /// Coordinates use the same normalized playback surface for polygons and curves.
 pub fn extract_metafile_fill_operations(
@@ -380,9 +506,9 @@ pub fn extract_metafile_fill_operations(
     return Ok(None);
   }
   let result = if is_emf(data) {
-    extract_emf_interpreter(data, options, EmfVectorMode::Fills)
+    extract_emf_interpreter(data, options, EmfVectorMode::Fills, None)
   } else if let Ok(Some(embedded)) = crate::wmf::embedded_enhanced_metafile(data) {
-    extract_emf_interpreter(&embedded.data, options, EmfVectorMode::Fills)
+    extract_emf_interpreter(&embedded.data, options, EmfVectorMode::Fills, None)
   } else {
     extract_wmf_interpreter(data, options, WmfVectorMode::Scene, None)
   };
@@ -402,6 +528,7 @@ enum VectorBrush {
 enum VectorPen {
   Null,
   SolidCosmetic([u8; 3]),
+  DottedCosmetic([u8; 3]),
   WmfLogical {
     color: [u8; 3],
     width: u16,
@@ -548,9 +675,12 @@ impl VectorMapping {
   }
 
   fn map_point(self, point: EmfPoint) -> Option<MetafileVectorPoint> {
-    let (x, y) = self.world_transform.apply(point);
-    let scale_x = self.viewport_ext_x as f32 / nonzero_mapping_extent(self.window_ext_x) as f32;
-    let scale_y = self.viewport_ext_y as f32 / nonzero_mapping_extent(self.window_ext_y) as f32;
+    self.map_xy(point.x as f32, point.y as f32)
+  }
+
+  fn map_xy(self, x: f32, y: f32) -> Option<MetafileVectorPoint> {
+    let (x, y) = self.world_transform.apply_xy(x, y);
+    let [scale_x, scale_y] = self.page_scale();
     let x = ((self.viewport_org_x as f32 + (x - self.window_org_x as f32) * scale_x
       - self.playback_origin_x)
       * self.playback_scale_x)
@@ -560,6 +690,19 @@ impl VectorMapping {
       * self.playback_scale_y)
       / self.surface_height;
     (x.is_finite() && y.is_finite()).then_some(MetafileVectorPoint { x, y })
+  }
+
+  fn page_scale(self) -> [f32; 2] {
+    [
+      self.viewport_ext_x as f32 / nonzero_mapping_extent(self.window_ext_x) as f32,
+      self.viewport_ext_y as f32 / nonzero_mapping_extent(self.window_ext_y) as f32,
+    ]
+  }
+
+  fn offset_to_pixel_center(self, mut point: MetafileVectorPoint) -> MetafileVectorPoint {
+    point.x += 0.5 * self.playback_scale_x / self.surface_width;
+    point.y += 0.5 * self.playback_scale_y / self.surface_height;
+    point
   }
 
   fn map_device_point(self, point: EmfPoint, centered: bool) -> Option<MetafileVectorPoint> {
@@ -647,6 +790,7 @@ struct VectorGraphicsState {
   pen: VectorPen,
   binary_raster_operation: Option<WmfBinaryRasterOperation>,
   fill_rule: MetafileVectorFillRule,
+  arc_direction: EmrArcDirection,
   current_pos: EmfPoint,
   clip: Option<[f32; 4]>,
   excluded_clip: Option<[f32; 4]>,
@@ -658,8 +802,11 @@ struct VectorInterpreter {
   fills: Vec<MetafileFillOperation>,
   drawing: Option<Vec<MetafileVectorDraw>>,
   word_pens: Option<word_pen::State>,
-  wmf_drawing: bool,
+  wmf_mode: Option<WmfVectorMode>,
+  emf_in_wmf: bool,
+  office_emf_picture_frame: bool,
   text: Vec<MetafileTextPlacement>,
+  embedded_wmf: Option<EmbeddedWmf>,
 }
 
 impl VectorInterpreter {
@@ -672,6 +819,7 @@ impl VectorInterpreter {
         pen: VectorPen::SolidCosmetic([0; 3]),
         binary_raster_operation: Some(WmfBinaryRasterOperation::CopyPen),
         fill_rule: MetafileVectorFillRule::Alternate,
+        arc_direction: EmrArcDirection::CounterClockwise,
         current_pos: EmfPoint { x: 0, y: 0 },
         clip: None,
         excluded_clip: None,
@@ -680,8 +828,17 @@ impl VectorInterpreter {
       fills: Vec::new(),
       drawing: None,
       word_pens: None,
-      wmf_drawing: false,
+      wmf_mode: None,
+      emf_in_wmf: false,
+      office_emf_picture_frame: false,
       text: Vec::new(),
+      embedded_wmf: None,
+    }
+  }
+
+  fn into_drawing(self) -> MetafileVectorDrawing {
+    MetafileVectorDrawing {
+      operations: self.drawing.unwrap_or_default(),
     }
   }
 
@@ -699,10 +856,10 @@ impl VectorInterpreter {
 
   fn emit_polygon(&mut self, points: &[EmfPoint]) -> bool {
     let polygon = points.to_vec();
-    self.emit_polygons(std::slice::from_ref(&polygon))
+    self.emit_polygons(std::slice::from_ref(&polygon), false)
   }
 
-  fn emit_polygons(&mut self, polygons: &[Vec<EmfPoint>]) -> bool {
+  fn emit_polygons(&mut self, polygons: &[Vec<EmfPoint>], bounded_primitive: bool) -> bool {
     // Polygon and PolyPolygon both stroke their contours after filling. A
     // visible pen therefore makes a fill-only PDF scene incomplete.
     if self.drawing.is_none() && self.graphics.pen != VectorPen::Null {
@@ -733,11 +890,23 @@ impl VectorInterpreter {
       }
       subpaths.push(mapped);
     }
-    self.emit_mapped_polygons(subpaths)
+    self.emit_mapped_polygons(subpaths, bounded_primitive)
   }
 
   fn map_drawing_point(&self, point: EmfPoint) -> Option<MetafileVectorPoint> {
-    if self.wmf_drawing {
+    if self.office_emf_picture_frame {
+      return self.graphics.mapping.map_point(point);
+    }
+    if self.emf_in_wmf {
+      let mapping = self.graphics.mapping;
+      let point = mapping.map_point(point)?;
+      return Some(if self.graphics.pen == VectorPen::Null {
+        point
+      } else {
+        mapping.offset_to_pixel_center(point)
+      });
+    }
+    if self.wmf_mode.is_some() {
       if matches!(
         self.graphics.pen,
         VectorPen::WmfLogical {
@@ -755,6 +924,21 @@ impl VectorInterpreter {
         .graphics
         .mapping
         .map_device_point(point, self.graphics.pen != VectorPen::Null)
+    }
+  }
+
+  fn cosmetic_pen_width(&self) -> [f32; 2] {
+    let mapping = self.graphics.mapping;
+    if self.emf_in_wmf {
+      // The placeable wrapper plays the embedded paths on the GDI logical
+      // grid. Width 0 and width 1 both realize one cell on that grid.
+      let [x, y] = mapping.page_scale();
+      [
+        x.abs() * mapping.playback_scale_x / mapping.surface_width,
+        y.abs() * mapping.playback_scale_y / mapping.surface_height,
+      ]
+    } else {
+      [1.0 / mapping.surface_width, 1.0 / mapping.surface_height]
     }
   }
 
@@ -785,7 +969,39 @@ impl VectorInterpreter {
       y: (p.y as f32 + 0.5 - mapping.playback_origin_y) * mapping.playback_scale_y
         / mapping.surface_height,
     });
-    self.emit_mapped_stroke(vec![points.to_vec()], false)
+    self.emit_mapped_stroke(vec![points.to_vec()], false, false)
+  }
+
+  fn emit_classic_dotted_line(
+    &mut self,
+    start: EmfPoint,
+    end: EmfPoint,
+    color: [u8; 3],
+    width: [f32; 2],
+  ) -> bool {
+    if self.graphics.binary_raster_operation != Some(WmfBinaryRasterOperation::CopyPen) {
+      return false;
+    }
+    let mapping = self.graphics.mapping;
+    let (Some(start), Some(end)) = (mapping.map_point(start), mapping.map_point(end)) else {
+      return false;
+    };
+    let Some(drawing) = &mut self.drawing else {
+      return false;
+    };
+    // Office writes the cosmetic dotted pen at the recording corners.
+    drawing.push(MetafileVectorDraw::Stroke {
+      subpaths: vec![vec![start, end]],
+      color,
+      width,
+      line_cap: MetafileVectorLineCap::Flat,
+      dotted: true,
+      closed: false,
+      interior_clip: None,
+      clip: self.graphics.clip,
+      excluded_clip: self.graphics.excluded_clip,
+    });
+    true
   }
 
   fn emit_wmf_line(&mut self, start: EmfPoint, end: EmfPoint) -> bool {
@@ -816,7 +1032,11 @@ impl VectorInterpreter {
     supported
   }
 
-  fn emit_mapped_polygons(&mut self, subpaths: Vec<Vec<MetafileVectorPoint>>) -> bool {
+  fn emit_mapped_polygons(
+    &mut self,
+    subpaths: Vec<Vec<MetafileVectorPoint>>,
+    bounded_primitive: bool,
+  ) -> bool {
     if subpaths.is_empty() {
       return true;
     }
@@ -846,11 +1066,22 @@ impl VectorInterpreter {
         });
       }
     }
-    self.emit_mapped_stroke(subpaths, true)
+    self.emit_mapped_stroke(subpaths, true, bounded_primitive)
   }
 
-  fn emit_mapped_stroke(&mut self, subpaths: Vec<Vec<MetafileVectorPoint>>, closed: bool) -> bool {
+  fn emit_mapped_stroke(
+    &mut self,
+    subpaths: Vec<Vec<MetafileVectorPoint>>,
+    closed: bool,
+    bounded_primitive: bool,
+  ) -> bool {
+    if self.word_pens.is_some() {
+      return word_pen::mapped_stroke(self, subpaths, closed);
+    }
+    // PowerPoint's converted WMF picture uses the MS-WMF bounding-rectangle
+    // rule. The ordered Word chart output clips the closed polygons as well.
     let interior_clip = (closed
+      && (bounded_primitive || self.wmf_mode != Some(WmfVectorMode::PowerPointPicture))
       && matches!(
         self.graphics.pen,
         VectorPen::WmfLogical {
@@ -861,31 +1092,12 @@ impl VectorInterpreter {
     .then_some(self.graphics.fill_rule);
     let (color, width) = match self.graphics.pen {
       VectorPen::Null => return true,
-      VectorPen::SolidCosmetic(color) => (
-        color,
-        [
-          1.0 / self.graphics.mapping.surface_width,
-          1.0 / self.graphics.mapping.surface_height,
-        ],
-      ),
+      VectorPen::SolidCosmetic(color) => (color, self.cosmetic_pen_width()),
       VectorPen::WmfLogical { color, width, .. } => {
-        let mapping = self.graphics.mapping;
         let width = f32::from(width) * if interior_clip.is_some() { 2.0 } else { 1.0 };
-        (
-          color,
-          [
-            (width * mapping.viewport_ext_x as f32 / mapping.window_ext_x as f32
-              * mapping.playback_scale_x
-              / mapping.surface_width)
-              .abs(),
-            (width * mapping.viewport_ext_y as f32 / mapping.window_ext_y as f32
-              * mapping.playback_scale_y
-              / mapping.surface_height)
-              .abs(),
-          ],
-        )
+        (color, self.wmf_pen_width(width))
       }
-      VectorPen::Word(_) | VectorPen::Unsupported => return false,
+      VectorPen::DottedCosmetic(_) | VectorPen::Word(_) | VectorPen::Unsupported => return false,
     };
     if self.graphics.binary_raster_operation != Some(WmfBinaryRasterOperation::CopyPen) {
       return false;
@@ -899,15 +1111,30 @@ impl VectorInterpreter {
       width,
       closed,
       interior_clip,
-      line_cap: if closed || self.wmf_drawing {
+      line_cap: if closed || self.wmf_mode.is_some() || self.emf_in_wmf {
         MetafileVectorLineCap::Flat
       } else {
         MetafileVectorLineCap::Square
       },
+      dotted: false,
       clip: self.graphics.clip,
       excluded_clip: self.graphics.excluded_clip,
     });
     true
+  }
+
+  fn wmf_pen_width(&self, width: f32) -> [f32; 2] {
+    let mapping = self.graphics.mapping;
+    [
+      (width * mapping.viewport_ext_x as f32 / mapping.window_ext_x as f32
+        * mapping.playback_scale_x
+        / mapping.surface_width)
+        .abs(),
+      (width * mapping.viewport_ext_y as f32 / mapping.window_ext_y as f32
+        * mapping.playback_scale_y
+        / mapping.surface_height)
+        .abs(),
+    ]
   }
 
   fn emit_polyline(&mut self, points: &[EmfPoint]) -> bool {
@@ -921,7 +1148,80 @@ impl VectorInterpreter {
     else {
       return false;
     };
-    self.emit_mapped_stroke(vec![mapped], false)
+    self.emit_mapped_stroke(vec![mapped], false, false)
+  }
+
+  fn emit_ellipse(&mut self, bounds: RectL, arc: Option<EmrArc>) -> bool {
+    if self.word_pens.is_some() || self.graphics.excluded_clip.is_some() {
+      return false;
+    }
+    let mapping = self.graphics.mapping;
+    let fill = if arc.is_some() {
+      None
+    } else {
+      match self.graphics.brush {
+        VectorBrush::Unsupported => return false,
+        VectorBrush::Null => None,
+        VectorBrush::Solid(color) => Some(color),
+      }
+    };
+    let mut inset = 0.0;
+    let stroke = match self.graphics.pen {
+      VectorPen::Null => None,
+      VectorPen::SolidCosmetic(color) => Some(MetafileCurveStroke {
+        color,
+        width: self.cosmetic_pen_width(),
+      }),
+      VectorPen::WmfLogical {
+        color,
+        width,
+        inside_frame,
+      } if !inside_frame
+        || (arc.is_none() && self.wmf_mode == Some(WmfVectorMode::PowerPointPicture)) =>
+      {
+        let width = f32::from(width);
+        if inside_frame {
+          inset = width / 2.0;
+        }
+        Some(MetafileCurveStroke {
+          color,
+          width: self.wmf_pen_width(width),
+        })
+      }
+      _ => return false,
+    };
+    if fill.is_none() && stroke.is_none() {
+      return true;
+    }
+    if self.graphics.binary_raster_operation != Some(WmfBinaryRasterOperation::CopyPen) {
+      return false;
+    }
+    let Some(mut ellipse) = ellipse::Ellipse::new(bounds) else {
+      return true;
+    };
+    if !ellipse.inset(inset) {
+      return false;
+    }
+    let center_arc = arc.is_some() && self.emf_in_wmf;
+    let Some(path) = ellipse.path(arc.as_ref(), self.graphics.arc_direction, |x, y| {
+      let mut point = mapping.map_xy(x, y)?;
+      if center_arc {
+        point = mapping.offset_to_pixel_center(point);
+      }
+      Some(tiny_skia::Point::from_xy(point.x, point.y))
+    }) else {
+      return false;
+    };
+    let Some(drawing) = &mut self.drawing else {
+      return false;
+    };
+    drawing.push(MetafileVectorDraw::Curve {
+      path,
+      fill,
+      stroke,
+      clip: self.graphics.clip,
+    });
+    true
   }
 
   fn emit_rectangle(&mut self, rect: crate::types::RectL) -> bool {
@@ -962,7 +1262,7 @@ impl VectorInterpreter {
     else {
       return false;
     };
-    self.emit_mapped_polygons(vec![mapped])
+    self.emit_mapped_polygons(vec![mapped], true)
   }
 
   fn emit_patcopy(&mut self, value: &crate::emf::EmrBitBlt) -> bool {
@@ -1034,6 +1334,26 @@ impl VectorInterpreter {
     self.graphics.clip = Some(clip);
     true
   }
+
+  fn exclude_clip(&mut self, rect: RectL) -> bool {
+    let Some(hole) = self.graphics.mapping.map_clip_rect(rect) else {
+      return false;
+    };
+    let outer = self.graphics.clip.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    if hole[0] >= outer[2] || hole[1] >= outer[3] || hole[2] <= outer[0] || hole[3] <= outer[1] {
+      return true;
+    }
+    if self
+      .graphics
+      .excluded_clip
+      .is_some_and(|previous| previous != hole)
+    {
+      return false;
+    }
+    self.graphics.clip = Some(outer);
+    self.graphics.excluded_clip = Some(hole);
+    true
+  }
 }
 
 struct VectorEmfDeviceContextBridge {
@@ -1057,6 +1377,7 @@ fn begin_vector_emf_device_context(
     pen: VectorPen::SolidCosmetic([0; 3]),
     binary_raster_operation: Some(WmfBinaryRasterOperation::CopyPen),
     fill_rule: MetafileVectorFillRule::Alternate,
+    arc_direction: EmrArcDirection::CounterClockwise,
     current_pos: EmfPoint { x: 0, y: 0 },
     clip: None,
     excluded_clip: None,
@@ -1158,19 +1479,42 @@ fn emf_line_can_be_covered_by_patcopy(
     && ((start.y == end.y && end.x > start.x) || (start.x == end.x && end.y > start.y))
 }
 
-/// Recover the ordered classic graphics and text of a PowerPoint OLE picture.
-pub fn extract_powerpoint_emf_text_drawing(
+/// Recover ordered classic EMF graphics and text for fixed-output Office pictures.
+pub fn extract_office_emf_text_drawing(
   data: &[u8],
   options: RenderOptions,
+) -> Option<MetafileTextDrawing> {
+  extract_classic_emf_text_drawing(data, options, false)
+}
+
+fn extract_classic_emf_text_drawing(
+  data: &[u8],
+  options: RenderOptions,
+  emf_in_wmf: bool,
 ) -> Option<MetafileTextDrawing> {
   if options.monochrome_dib_palette_override.is_some() {
     return None;
   }
   let clips =
     super::text_layer::powerpoint_text_clips(data, options.word_emf_logical_font_metrics)?;
-  let state = extract_emf_interpreter(data, options, EmfVectorMode::PowerPoint(&clips)).ok()??;
+  extract_ordered_emf_drawing(
+    data,
+    options,
+    EmfVectorMode::OfficeText {
+      clips: &clips,
+      emf_in_wmf,
+    },
+  )
+}
+
+fn extract_ordered_emf_drawing(
+  data: &[u8],
+  options: RenderOptions,
+  mode: EmfVectorMode<'_>,
+) -> Option<MetafileTextDrawing> {
+  let state = extract_emf_interpreter(data, options, mode, None).ok()??;
   let operations = state.drawing?;
-  if operations.is_empty() && state.text.is_empty() {
+  if state.embedded_wmf.is_some() || (operations.is_empty() && state.text.is_empty()) {
     return None;
   }
   Some(MetafileTextDrawing {
@@ -1179,22 +1523,145 @@ pub fn extract_powerpoint_emf_text_drawing(
   })
 }
 
+/// Recover a complete vector WMF drawn as the sole image in an EMF+ stream.
+pub fn extract_powerpoint_embedded_wmf_drawing(
+  data: &[u8],
+  options: RenderOptions,
+) -> Option<PowerPointEmbeddedWmfDrawing> {
+  if !is_emf(data) || options.monochrome_dib_palette_override.is_some() {
+    return None;
+  }
+  let signature = crate::wmf::PLACEABLE_KEY.to_le_bytes();
+  let source = EmfMetafileRef::from_bytes(data).ok()?;
+  if !source
+    .records()
+    .filter_map(|record| record.emf_plus_payload())
+    .any(|bytes| {
+      bytes
+        .windows(signature.len())
+        .any(|window| window == signature)
+    })
+  {
+    return None;
+  }
+  let state =
+    extract_emf_interpreter(data, options, EmfVectorMode::PowerPointEmbeddedWmf, None).ok()??;
+  if !state.drawing?.is_empty() || !state.text.is_empty() {
+    return None;
+  }
+  let embedded = state.embedded_wmf?;
+  let options = RenderOptions {
+    wmf_external_header: None,
+    wmf_conversion_profile: None,
+    word_emf_vector_pens: true,
+    ..options
+  };
+  let drawing = ordered_wmf_text_drawing(&embedded.data, options, WmfTextOutput::Interleaved)?;
+  let mut runs = extract_wmf_text_runs(&embedded.data, options);
+  link_powerpoint_wmf_fonts(&mut runs, options.wmf_ansi_code_page);
+  (drawing.text.len() == runs.len()).then_some(PowerPointEmbeddedWmfDrawing {
+    bounds: embedded.bounds,
+    logical_size: embedded.logical_size,
+    drawing,
+    runs,
+  })
+}
+
+/// Recover ordered graphics and text of a PowerPoint OLE picture.
+pub fn extract_powerpoint_emf_text_drawing(
+  data: &[u8],
+  options: RenderOptions,
+) -> Option<MetafileTextDrawing> {
+  extract_powerpoint_emf_drawing(data, options, false)
+}
+
+fn extract_powerpoint_emf_drawing(
+  data: &[u8],
+  options: RenderOptions,
+  emf_in_wmf: bool,
+) -> Option<MetafileTextDrawing> {
+  extract_classic_emf_text_drawing(data, options, emf_in_wmf).or_else(|| {
+    if options.monochrome_dib_palette_override.is_some()
+      || !super::text_layer::can_lift_powerpoint_plus_text(
+        data,
+        options.word_emf_logical_font_metrics,
+      )
+    {
+      return None;
+    }
+    extract_ordered_emf_drawing(data, options, EmfVectorMode::PowerPointPlus)
+  })
+}
+
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum EmfVectorMode<'a> {
   Fills,
   Drawing,
-  PowerPoint(&'a [usize]),
+  Picture,
+  OfficeText {
+    clips: &'a [usize],
+    emf_in_wmf: bool,
+  },
+  PowerPointPlus,
+  PowerPointEmbeddedWmf,
+}
+
+fn emf_bitmap_picture(
+  graphics: VectorGraphicsState,
+  dest: PointL,
+  size: SizeL,
+  source: impl FnOnce() -> Option<(Vec<u8>, [u32; 2])>,
+) -> Option<super::MetafileBitmapPicture> {
+  let mapping = graphics.mapping;
+  if graphics.clip.is_some()
+    || graphics.excluded_clip.is_some()
+    || mapping.world_transform.m12 != 0.0
+    || mapping.world_transform.m21 != 0.0
+  {
+    return None;
+  }
+  let start = mapping.map_point(point_l(dest))?;
+  let end = mapping.map_point(EmfPoint {
+    x: dest.x.checked_add(size.cx)?,
+    y: dest.y.checked_add(size.cy)?,
+  })?;
+  let width = (end.x - start.x).abs();
+  let height = (end.y - start.y).abs();
+  if width <= 0.0 || height <= 0.0 {
+    return None;
+  }
+  let (data, source_size) = source()?;
+  Some(super::MetafileBitmapPicture {
+    bitmap: super::MetafileBitmapLayer {
+      data,
+      content_type: "image/png",
+      x: start.x.min(end.x),
+      y: start.y.min(end.y),
+      width,
+      height,
+      flip_horizontal: end.x < start.x,
+      flip_vertical: end.y < start.y,
+    },
+    source_size,
+    half_pixel_offset: false,
+  })
 }
 
 fn extract_emf_interpreter(
   data: &[u8],
   options: RenderOptions,
   mode: EmfVectorMode<'_>,
+  mut picture_layers: Option<&mut Vec<MetafilePictureLayer>>,
 ) -> Result<Option<VectorInterpreter>, String> {
   let drawing = mode != EmfVectorMode::Fills;
-  let ordered = matches!(mode, EmfVectorMode::PowerPoint(_));
+  let classic_text = matches!(mode, EmfVectorMode::OfficeText { .. });
+  let plus_drawing = matches!(
+    mode,
+    EmfVectorMode::PowerPointPlus | EmfVectorMode::PowerPointEmbeddedWmf
+  );
+  let ordered = classic_text || plus_drawing;
   let mut clips = match mode {
-    EmfVectorMode::PowerPoint(records) => records,
+    EmfVectorMode::OfficeText { clips, .. } => clips,
     _ => &[],
   }
   .iter()
@@ -1203,12 +1670,44 @@ fn extract_emf_interpreter(
   let metafile = EmfMetafileRef::from_bytes(data).map_err(|error| error.to_string())?;
   // Classic OLE drawing and its character runs share the recording-device
   // frame. The independent GDI+ graphics path uses its inclusive surface.
-  let geometry = if ordered {
+  let office_emf_picture_frame = classic_text && options.office_emf_picture_frame;
+  let geometry = if classic_text && !office_emf_picture_frame {
     super::emf_playback_geometry(data)?
   } else {
     emf_gdiplus_playback_geometry(data)?
   };
-  let mut interpreter = VectorInterpreter::new(VectorMapping::emf(geometry));
+  let mut plus = plus_drawing.then(|| {
+    emf_plus::Replay::new(
+      geometry,
+      options,
+      mode == EmfVectorMode::PowerPointEmbeddedWmf,
+    )
+  });
+  let mut mapping = VectorMapping::emf(geometry);
+  if mode == EmfVectorMode::Picture {
+    let Some(bounds) = super::metafile_image_bounds(data) else {
+      return Ok(None);
+    };
+    [
+      mapping.playback_origin_x,
+      mapping.playback_origin_y,
+      mapping.surface_width,
+      mapping.surface_height,
+    ] = bounds.source;
+  }
+  let mut interpreter = VectorInterpreter::new(mapping);
+  interpreter.office_emf_picture_frame = office_emf_picture_frame;
+  let dotted_width = classic_text
+    .then(|| super::metafile_physical_size(data, Some("image/emf")))
+    .flatten()
+    .map(|size| [0.14 / size.width_pt, 0.14 / size.height_pt]);
+  interpreter.emf_in_wmf = matches!(
+    mode,
+    EmfVectorMode::OfficeText {
+      emf_in_wmf: true,
+      ..
+    }
+  );
   if drawing {
     interpreter.drawing = Some(Vec::new());
     if options.word_emf_vector_pens {
@@ -1224,10 +1723,16 @@ fn extract_emf_interpreter(
   let mut emf_plus_playback = false;
   let mut emf_device_context = None;
   let mut pending_line = None;
-  for (index, record) in metafile.records().enumerate() {
+  let mut preceding_patcopy = None;
+  let mut records = metafile.records().enumerate();
+  while let Some((index, record)) = records.next() {
+    if super::is_empty_emf_spool_comment(record) {
+      continue;
+    }
     let record_type = record.record_type;
     let record_data = record.data;
     let record = record.parse_data().map_err(|error| error.to_string())?;
+    let background = preceding_patcopy.take();
     let is_emf_plus_comment = matches!(&record, EmfRecordData::Comment(EmrComment::EmfPlus { .. }));
     if is_emf_plus_comment && let Some(bridge) = emf_device_context.take() {
       end_vector_emf_device_context(bridge, &mut interpreter, &mut objects);
@@ -1335,11 +1840,11 @@ fn extract_emf_interpreter(
       }
       EmfRecordData::RestoreDc(value) => value.saved_dc == -1 && interpreter.restore_latest(),
       EmfRecordData::SetWorldTransform(value) => {
-        interpreter.graphics.mapping.world_transform = emf_transform(value.transform);
+        interpreter.graphics.mapping.world_transform = xform_to_transform(value.transform);
         true
       }
       EmfRecordData::ModifyWorldTransform(value) => {
-        let transform = emf_transform(value.transform);
+        let transform = xform_to_transform(value.transform);
         let current = interpreter.graphics.mapping.world_transform;
         let Some(updated) = (match value.mode_kind() {
           Some(EmrModifyWorldTransformMode::Identity) => Some(EmfTransform::identity()),
@@ -1359,6 +1864,14 @@ fn extract_emf_interpreter(
         } else {
           match value.pen_line_style_kind() {
             Some(EmrPenLineStyle::Null) => VectorPen::Null,
+            Some(EmrPenLineStyle::Dot)
+              if classic_text
+                && value.width.x == 0
+                && value.width.y == 0
+                && value.color.reserved == 0 =>
+            {
+              VectorPen::DottedCosmetic(color(value.color))
+            }
             Some(EmrPenLineStyle::Solid)
               if value.pen_type_kind() == Some(EmrPenType::Cosmetic)
                 && (value.width.x == 0 || (drawing && value.width.x == 1))
@@ -1417,6 +1930,9 @@ fn extract_emf_interpreter(
         let end = point_l(value.point);
         let supported = if interpreter.graphics.pen == VectorPen::Null {
           true
+        } else if let VectorPen::DottedCosmetic(color) = interpreter.graphics.pen {
+          dotted_width
+            .is_some_and(|width| interpreter.emit_classic_dotted_line(start, end, color, width))
         } else if interpreter.word_pens.is_some() {
           word_pen::line(&mut interpreter, start, end)
         } else if ordered {
@@ -1470,14 +1986,18 @@ fn extract_emf_interpreter(
       }
       EmfRecordData::PolyPolygon(value) => {
         let polygons = split_emf_polygons_l(&value.counts, &value.points);
-        interpreter.emit_polygons(&polygons)
+        interpreter.emit_polygons(&polygons, false)
       }
       EmfRecordData::PolyPolygon16(value) => {
         let polygons = split_emf_polygons_s(&value.counts, &value.points);
-        interpreter.emit_polygons(&polygons)
+        interpreter.emit_polygons(&polygons, false)
       }
       EmfRecordData::Rectangle(value) if drawing => interpreter.emit_rectangle(value.bounds),
-      EmfRecordData::IntersectClipRect(value) if ordered => {
+      EmfRecordData::Arc(value) if ordered => {
+        interpreter.emit_ellipse(value.box_bounds, Some(value))
+      }
+      EmfRecordData::Ellipse(value) if ordered => interpreter.emit_ellipse(value.bounds, None),
+      EmfRecordData::IntersectClipRect(value) if classic_text => {
         if clips.next_if_eq(&index).is_none() {
           true
         } else if value.rect.left >= value.rect.right || value.rect.top >= value.rect.bottom {
@@ -1488,6 +2008,11 @@ fn extract_emf_interpreter(
         }
       }
       EmfRecordData::IntersectClipRect(value) if drawing => interpreter.intersect_clip(value.rect),
+      EmfRecordData::ExcludeClipRect(value) if classic_text => interpreter.exclude_clip(value.rect),
+      EmfRecordData::SetMetaRgn if plus.is_some() => {
+        interpreter.graphics.clip.is_none() && interpreter.graphics.excluded_clip.is_none()
+      }
+      EmfRecordData::SetLayout(value) if plus.is_some() => value.layout_mode == 0,
       EmfRecordData::IntersectClipRect(_) if decomposed_stream => {
         saw_intersect_clip = true;
         true
@@ -1505,14 +2030,37 @@ fn extract_emf_interpreter(
               ],
             )
           });
+          interpreter.graphics.excluded_clip = None;
           true
         } else {
           false
         }
       }
+      EmfRecordData::ExtTextOutW(value)
+        if mode == EmfVectorMode::PowerPointEmbeddedWmf
+          && !value
+            .text
+            .options
+            .contains(crate::emf::ExtTextOutOptions::OPAQUE)
+          && value
+            .text
+            .text
+            .as_str()
+            .is_ok_and(|text| text.trim().is_empty()) =>
+      {
+        true
+      }
       EmfRecordData::ExtTextOutW(value) if ordered => {
         // Ordered text validation requires authored advances for each nonempty string.
-        if !value.text.dx.is_empty() {
+        let text = value
+          .text
+          .text
+          .as_str()
+          .map_err(|error| error.to_string())?;
+        if !value.text.dx.is_empty() && !text.trim().is_empty() {
+          if interpreter.graphics.excluded_clip.is_some() {
+            return Ok(None);
+          }
           interpreter.text.push(MetafileTextPlacement {
             preceding_operations: interpreter.drawing.as_ref().map_or(0, Vec::len),
             clip: interpreter.graphics.clip,
@@ -1528,7 +2076,87 @@ fn extract_emf_interpreter(
       {
         true
       }
-      EmfRecordData::BitBlt(value) if ordered => interpreter.emit_patcopy(&value),
+      EmfRecordData::StretchDiBits(value) if mode == EmfVectorMode::Picture => {
+        let Some(layers) = picture_layers.as_deref_mut() else {
+          return Ok(None);
+        };
+        let Some(bitmap) =
+          emf_bitmap_picture(interpreter.graphics, value.dest, value.dest_size, || {
+            super::bitmap_picture::classic_emf_full_source_bitmap(
+              &value,
+              options.max_pixels,
+              super::bitmap_picture::ClassicEmfBitmapSource::Exact,
+            )
+          })
+        else {
+          return Ok(None);
+        };
+        flush_picture_drawing(&mut interpreter, layers);
+        layers.push(MetafilePictureLayer::Bitmap(bitmap));
+        true
+      }
+      EmfRecordData::AlphaBlend(value) if ordered => {
+        let Some(picture) =
+          emf_bitmap_picture(interpreter.graphics, value.dest, value.dest_size, || {
+            super::bitmap_picture::classic_emf_alpha_bitmap(&value, options.max_pixels)
+          })
+        else {
+          return Ok(None);
+        };
+        interpreter
+          .drawing
+          .as_mut()
+          .unwrap()
+          .push(MetafileVectorDraw::Bitmap {
+            picture,
+            clip: None,
+          });
+        true
+      }
+      EmfRecordData::BitBlt(mask)
+        if classic_text
+          && mask.raster_operation_code() == WmfTernaryRasterOperationCode::SRCAND =>
+      {
+        let Some((_, color)) = records.next() else {
+          return Ok(None);
+        };
+        let EmfRecordData::StretchDiBits(color) =
+          color.parse_data().map_err(|error| error.to_string())?
+        else {
+          return Ok(None);
+        };
+        let background = background
+          .filter(|&(dest, size, _)| dest == mask.dest && size == mask.dest_size)
+          .map(|(_, _, color)| color);
+        let Some(picture) =
+          emf_bitmap_picture(interpreter.graphics, color.dest, color.dest_size, || {
+            super::bitmap_picture::classic_emf_masked_bitmap(
+              &mask,
+              &color,
+              background,
+              options.max_pixels,
+            )
+          })
+        else {
+          return Ok(None);
+        };
+        interpreter
+          .drawing
+          .as_mut()
+          .unwrap()
+          .push(MetafileVectorDraw::Bitmap {
+            picture,
+            clip: None,
+          });
+        true
+      }
+      EmfRecordData::BitBlt(value) if ordered || mode == EmfVectorMode::Picture => {
+        let emitted = interpreter.emit_patcopy(&value);
+        if emitted && let VectorBrush::Solid(color) = interpreter.graphics.brush {
+          preceding_patcopy = Some((value.dest, value.dest_size, color));
+        }
+        emitted
+      }
       EmfRecordData::BitBlt(value) if options.suppress_solid_pattern_rects => {
         if let Some((start, end, mut graphics)) = pending_line.take() {
           graphics.brush = interpreter.graphics.brush;
@@ -1537,10 +2165,23 @@ fn extract_emf_interpreter(
           is_lifted_emf_solid_patcopy(&value, interpreter.graphics.brush)
         }
       }
-      EmfRecordData::Comment(EmrComment::EmfPlus { records, .. })
-        if decomposed_stream || ordered =>
-      {
-        match nonpainting_emf_plus_control(&records)? {
+      EmfRecordData::Comment(EmrComment::EmfPlus {
+        records,
+        emf_plus_trailing_data,
+        ..
+      }) if decomposed_stream || ordered => {
+        let control = if let Some(replay) = &mut plus {
+          if !emf_plus_trailing_data.is_empty() {
+            return Ok(None);
+          }
+          let Some(operations) = &mut interpreter.drawing else {
+            return Ok(None);
+          };
+          replay.comment(&records, operations)
+        } else {
+          nonpainting_emf_plus_control(&records)?
+        };
+        match control {
           Some(control) => {
             emf_plus_playback |= control.header;
             if emf_plus_playback && control.get_dc {
@@ -1581,9 +2222,15 @@ fn extract_emf_interpreter(
       | EmfRecordData::SelectPalette(_)
       | EmfRecordData::ResizePalette(_)
       | EmfRecordData::RealizePalette
-      | EmfRecordData::SetArcDirection(_)
       | EmfRecordData::SetMiterLimit(_)
       | EmfRecordData::SetTextJustification(_) => true,
+      EmfRecordData::SetArcDirection(value) => {
+        let Some(direction) = value.arc_direction_kind() else {
+          return Ok(None);
+        };
+        interpreter.graphics.arc_direction = direction;
+        true
+      }
       _ => false,
     };
     if !supported {
@@ -1597,9 +2244,11 @@ fn extract_emf_interpreter(
   if path.is_recording()
     || pending_line.is_some()
     || (saw_intersect_clip && !interpreter.fills.is_empty())
+    || plus.as_ref().is_some_and(|replay| !replay.complete())
   {
     return Ok(None);
   }
+  interpreter.embedded_wmf = plus.and_then(|replay| replay.embedded_wmf);
   Ok(saw_eof.then_some(interpreter))
 }
 
@@ -1607,6 +2256,7 @@ fn extract_emf_interpreter(
 enum WmfVectorMode {
   Scene,
   Drawing,
+  PowerPointPicture,
   BeforeText,
   Prefix,
   OrderedText,
@@ -1683,6 +2333,8 @@ pub fn extract_powerpoint_text_drawing(
 ) -> Option<MetafileTextDrawing> {
   if super::is_emf(data) {
     extract_powerpoint_emf_text_drawing(data, options)
+  } else if let Some(emf) = crate::wmf::embedded_enhanced_metafile(data).ok()? {
+    extract_powerpoint_emf_drawing(&emf.data, options, true)
   } else {
     ordered_wmf_text_drawing(data, options, WmfTextOutput::PowerPointTextOnly)
   }
@@ -1703,7 +2355,8 @@ fn ordered_wmf_text_drawing(
   if !crate::wmf::looks_like_wmf(data)
     || options.monochrome_dib_palette_override.is_some()
     || !supported_wmf_text(data, options, output)
-    || crate::wmf::embedded_enhanced_metafile(data).ok()?.is_some()
+    || (output != WmfTextOutput::PowerPointTextOnly
+      && crate::wmf::embedded_enhanced_metafile(data).ok()?.is_some())
   {
     return None;
   }
@@ -1899,7 +2552,7 @@ fn extract_wmf_interpreter(
   let drawing = mode != WmfVectorMode::Scene;
   if drawing {
     interpreter.drawing = Some(Vec::new());
-    interpreter.wmf_drawing = true;
+    interpreter.wmf_mode = Some(mode);
     interpreter.graphics.pen = VectorPen::WmfLogical {
       color: [0; 3],
       width: 1,
@@ -1977,7 +2630,10 @@ fn extract_wmf_interpreter(
       WmfRecordData::IntersectClipRect(rect)
         if matches!(
           mode,
-          WmfVectorMode::Drawing | WmfVectorMode::Prefix | WmfVectorMode::OrderedText
+          WmfVectorMode::Drawing
+            | WmfVectorMode::PowerPointPicture
+            | WmfVectorMode::Prefix
+            | WmfVectorMode::OrderedText
         ) =>
       {
         interpreter.intersect_clip(wmf_rect_l(rect))
@@ -1985,14 +2641,7 @@ fn extract_wmf_interpreter(
       WmfRecordData::ExcludeClipRect(rect)
         if matches!(mode, WmfVectorMode::Prefix | WmfVectorMode::OrderedText) =>
       {
-        let Some(hole) = interpreter.graphics.mapping.map_clip_rect(wmf_rect_l(rect)) else {
-          return Ok(None);
-        };
-        // SaveDC/RestoreDC owns the hole as well as the outer bounds. A
-        // compound region stays in full playback if one hole cannot express it.
-        let previous = interpreter.graphics.excluded_clip;
-        interpreter.graphics.excluded_clip = Some(hole);
-        interpreter.graphics.clip.is_some() && previous.is_none_or(|old| old == hole)
+        interpreter.graphics.clip.is_some() && interpreter.exclude_clip(wmf_rect_l(rect))
       }
       WmfRecordData::SetWindowOrg(value) => {
         interpreter.graphics.mapping.window_org_x = i32::from(value.x);
@@ -2084,12 +2733,16 @@ fn extract_wmf_interpreter(
             if value.pen.pen_line_style_kind() == Some(WmfPenLineStyle::Null) {
               VectorPen::Null
             } else if drawing
+              && matches!(value.pen.color_ref.reserved, 0 | 2)
               && (value.pen.pen_style == WmfPenLineStyle::Solid.raw()
                 || (value.pen.pen_style == WmfPenLineStyle::InsideFrame.raw()
                   && value.pen.width.x != 0
                   && matches!(
                     mode,
-                    WmfVectorMode::Prefix | WmfVectorMode::BeforeText | WmfVectorMode::OrderedText
+                    WmfVectorMode::PowerPointPicture
+                      | WmfVectorMode::Prefix
+                      | WmfVectorMode::BeforeText
+                      | WmfVectorMode::OrderedText
                   )))
               && value.pen.width.y == 0
             {
@@ -2112,7 +2765,9 @@ fn extract_wmf_interpreter(
         insert_wmf_object(
           &mut objects,
           VectorObject::Brush(match value.brush_style_kind() {
-            Some(WmfBrushStyle::Solid) => VectorBrush::Solid(color(value.color_ref)),
+            Some(WmfBrushStyle::Solid) if matches!(value.color_ref.reserved, 0 | 2) => {
+              VectorBrush::Solid(color(value.color_ref))
+            }
             Some(WmfBrushStyle::Null) => VectorBrush::Null,
             _ => VectorBrush::Unsupported,
           }),
@@ -2170,37 +2825,55 @@ fn extract_wmf_interpreter(
       }
       WmfRecordData::PolyPolygon(value) => {
         let polygons = split_wmf_polygons(&value.points_per_polygon, &value.points);
-        interpreter.emit_polygons(&polygons)
+        interpreter.emit_polygons(&polygons, false)
+      }
+      WmfRecordData::Ellipse(rect)
+        if matches!(
+          mode,
+          WmfVectorMode::PowerPointPicture | WmfVectorMode::OrderedText
+        ) =>
+      {
+        interpreter.emit_ellipse(wmf_rect_l(rect), None)
       }
       // Rectangle paints its interior and outline with the selected brush
       // and pen. With both null there is no output or current-position change.
       WmfRecordData::Rectangle(rect)
-        if mode == WmfVectorMode::OrderedText
-          && matches!(
-            interpreter.graphics.pen,
-            VectorPen::WmfLogical {
-              inside_frame: true,
-              width: 1,
-              ..
-            }
-          ) =>
+        if mode == WmfVectorMode::PowerPointPicture
+          || (mode == WmfVectorMode::OrderedText
+            && matches!(
+              interpreter.graphics.pen,
+              VectorPen::WmfLogical {
+                inside_frame: true,
+                width: 1,
+                ..
+              }
+            )) =>
       {
-        // META_RECTANGLE omits the far row and column. Word clips its
-        // doubled inside-frame pen to this same closed figure.
         let rect = wmf_rect_l(rect);
         if rect.right <= rect.left || rect.bottom <= rect.top {
           return Ok(None);
         }
-        let (left, top, right, bottom) = (rect.left, rect.top, rect.right - 1, rect.bottom - 1);
-        interpreter.emit_polygon(&[
-          EmfPoint { x: left, y: top },
-          EmfPoint { x: right, y: top },
-          EmfPoint {
-            x: right,
-            y: bottom,
-          },
-          EmfPoint { x: left, y: bottom },
-        ])
+        // A one-unit inside-frame pen occupies the last covered row and
+        // column. The regular shape keeps the open far edges of its bounds.
+        let offset = i32::from(mode == WmfVectorMode::OrderedText);
+        let (left, top, right, bottom) = (
+          rect.left,
+          rect.top,
+          rect.right - offset,
+          rect.bottom - offset,
+        );
+        interpreter.emit_polygons(
+          &[vec![
+            EmfPoint { x: left, y: top },
+            EmfPoint { x: right, y: top },
+            EmfPoint {
+              x: right,
+              y: bottom,
+            },
+            EmfPoint { x: left, y: bottom },
+          ]],
+          true,
+        )
       }
       WmfRecordData::Rectangle(_) if mode == WmfVectorMode::Prefix && text_seen => true,
       WmfRecordData::Rectangle(_) => {
@@ -2226,7 +2899,7 @@ fn extract_wmf_interpreter(
           };
           let size = [source.width as u32, source.height as u32];
           let data = super::rgb_to_png(&source.rgb, size[0], size[1])?;
-          flush_wmf_drawing(&mut interpreter, layers);
+          flush_picture_drawing(&mut interpreter, layers);
           layers.push(MetafilePictureLayer::Bitmap(super::MetafileBitmapPicture {
             bitmap: super::MetafileBitmapLayer {
               data,
@@ -2282,6 +2955,7 @@ fn extract_wmf_interpreter(
       | WmfRecordData::SetTextJustification(_)
       | WmfRecordData::SetBkColor(_)
       | WmfRecordData::SetTextColor(_)
+      | WmfRecordData::SelectPalette(_)
       | WmfRecordData::RealizePalette => true,
       _ => false,
     };
@@ -2411,17 +3085,6 @@ fn split_polygons<T: Copy>(
 
 fn color(color: ColorRef) -> [u8; 3] {
   [color.red, color.green, color.blue]
-}
-
-fn emf_transform(transform: XForm) -> EmfTransform {
-  EmfTransform {
-    m11: transform.m11,
-    m12: transform.m12,
-    m21: transform.m21,
-    m22: transform.m22,
-    dx: transform.dx,
-    dy: transform.dy,
-  }
 }
 
 fn emf_fill_rule(rule: Option<EmrPolygonFillMode>) -> Option<MetafileVectorFillRule> {

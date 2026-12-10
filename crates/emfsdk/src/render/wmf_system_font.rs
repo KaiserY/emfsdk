@@ -57,7 +57,7 @@ impl WmfSystemFontProfile {
     }
   }
 
-  pub(super) fn converted_advances(self, text: &str, device_scale: f32) -> Option<Vec<i16>> {
+  pub(super) fn converted_advances(self, text: &str, device_scale: f32) -> Option<Vec<i32>> {
     let metrics = metrics(self.conversion_height_px)?;
     let widths = text
       .chars()

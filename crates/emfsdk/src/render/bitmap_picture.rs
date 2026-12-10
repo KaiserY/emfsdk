@@ -3,12 +3,15 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 
-use crate::emf::{EmfMetafileRef, EmfRecordData, EmrComment, EmrPublicComment};
-use crate::emfplus::{
-  EmfPlusBitmapPayload, EmfPlusImageData, EmfPlusObjectAssembler, EmfPlusObjectData,
-  EmfPlusPointData, EmfPlusRecordData,
+use crate::emf::{
+  EmfMetafileRef, EmfRecordData, EmrAlphaBlend, EmrBitBlt, EmrBlendOperation, EmrComment,
+  EmrPublicComment, EmrStretchDiBits,
 };
-use crate::types::{PointF, RectF, XForm};
+use crate::emfplus::{
+  EmfPlusBitmapPayload, EmfPlusDrawImagePointsData, EmfPlusImageData, EmfPlusObjectAssembler,
+  EmfPlusObjectData, EmfPlusPixelOffsetMode, EmfPlusPointData, EmfPlusRecordData, EmfPlusUnitType,
+};
+use crate::types::{PointF, PointL, RectF, XForm};
 
 use super::{MetafileBitmapLayer, RenderOptions, emf_gdiplus_playback_geometry, is_emf};
 
@@ -28,10 +31,8 @@ pub fn extract_powerpoint_emf_bitmap_picture(
   data: &[u8],
   options: RenderOptions,
 ) -> Option<MetafileBitmapPicture> {
-  use crate::bitmap::DibColorUsage;
   use crate::emf::{EmfRecordType, EmrMapMode};
   use crate::types::PointL;
-  use crate::wmf::WmfTernaryRasterOperationCode;
 
   if !is_emf(data)
     || options.suppress_bitmap_layers
@@ -68,13 +69,7 @@ pub fn extract_powerpoint_emf_bitmap_picture(
       }
       EmfRecordData::SetWindowOrgEx(value) => window = value.origin,
       EmfRecordData::SetViewportOrgEx(value) => viewport = value.origin,
-      EmfRecordData::StretchDiBits(value)
-        if bitmap.is_none()
-          && value.raster_operation_code() == WmfTernaryRasterOperationCode::SRCCOPY
-          && value.color_usage_kind() == Some(DibColorUsage::RgbColors)
-          && value.source.x == 0
-          && value.source.y == 0 =>
-      {
+      EmfRecordData::StretchDiBits(value) if bitmap.is_none() => {
         bitmap = Some((value, extents, window, viewport));
       }
       EmfRecordData::Header(_)
@@ -103,40 +98,253 @@ pub fn extract_powerpoint_emf_bitmap_picture(
     extents.viewport[0],
     extents.viewport[1],
   );
-  let width = value.dest_size.cx as f32 * sx / frame_w;
-  let height = value.dest_size.cy as f32 * sy / frame_h;
-  if width <= 0.0 || height <= 0.0 {
+  let dest_width = value.dest_size.cx as f32 * sx;
+  let dest_height = value.dest_size.cy as f32 * sy;
+  if dest_width <= 0.0 || dest_height <= 0.0 {
     return None;
   }
-  let dib = value.bitmap.device_independent_bitmap().ok()?;
-  let source_size = [
-    u32::try_from(value.source.width).ok()?,
-    u32::try_from(value.source.height).ok()?,
-  ];
-  if source_size
-    != [
-      dib.info.header.width().unsigned_abs(),
-      dib.info.header.height().unsigned_abs(),
-    ]
-  {
-    return None;
-  }
-  let pixels =
-    super::device_independent_bitmap_to_rgb(&dib, DibColorUsage::RgbColors, None).ok()??;
+  let (png, source_size) =
+    classic_emf_full_source_bitmap(&value, None, ClassicEmfBitmapSource::Covering)?;
+  // When the source rectangle runs past a bottom-up DIB, PowerPoint
+  // preserves the requested stretch and the destination's lower-left edge.
+  let width = dest_width * (source_size[0] as f32 / value.source.width as f32);
+  let height = dest_height * (source_size[1] as f32 / value.source.height as f32);
   Some(MetafileBitmapPicture {
     bitmap: MetafileBitmapLayer {
-      data: super::rgb_to_png(&pixels.rgb, source_size[0], source_size[1]).ok()?,
+      data: png,
       content_type: "image/png",
       x: (viewport.x as f32 + (value.dest.x as f32 - window.x as f32) * sx - origin_x) / frame_w,
-      y: (viewport.y as f32 + (value.dest.y as f32 - window.y as f32) * sy - origin_y) / frame_h,
-      width,
-      height,
+      y: (viewport.y as f32 + (value.dest.y as f32 - window.y as f32) * sy - origin_y
+        + (dest_height - height))
+        / frame_h,
+      width: width / frame_w,
+      height: height / frame_h,
       flip_horizontal: false,
       flip_vertical: false,
     },
     source_size,
     half_pixel_offset: false,
   })
+}
+
+pub(super) enum ClassicEmfBitmapSource {
+  Exact,
+  Covering,
+}
+
+pub(super) fn classic_emf_full_source_bitmap(
+  value: &EmrStretchDiBits,
+  max_pixels: Option<u32>,
+  source: ClassicEmfBitmapSource,
+) -> Option<(Vec<u8>, [u32; 2])> {
+  use crate::wmf::WmfTernaryRasterOperationCode;
+
+  if value.raster_operation_code() != WmfTernaryRasterOperationCode::SRCCOPY {
+    return None;
+  }
+  let (pixels, size) = classic_emf_full_source_pixels(value, max_pixels, source)?;
+  Some((super::rgb_to_png(&pixels.rgb, size[0], size[1]).ok()?, size))
+}
+
+fn classic_emf_full_source_pixels(
+  value: &EmrStretchDiBits,
+  max_pixels: Option<u32>,
+  source: ClassicEmfBitmapSource,
+) -> Option<(super::RasterPixels, [u32; 2])> {
+  use crate::bitmap::DibColorUsage;
+
+  if value.color_usage_kind() != Some(DibColorUsage::RgbColors)
+    || value.source.x != 0
+    || value.source.y != 0
+  {
+    return None;
+  }
+  let dib = value.bitmap.device_independent_bitmap().ok()?;
+  let requested_size = [
+    u32::try_from(value.source.width).ok()?,
+    u32::try_from(value.source.height).ok()?,
+  ];
+  let dib_height = dib.info.header.height();
+  let source_size = [
+    dib.info.header.width().unsigned_abs(),
+    dib_height.unsigned_abs(),
+  ];
+  let fits = match source {
+    ClassicEmfBitmapSource::Exact => requested_size == source_size,
+    ClassicEmfBitmapSource::Covering => {
+      requested_size[0] >= source_size[0]
+        && (requested_size[1] == source_size[1]
+          || (dib_height > 0 && requested_size[1] > source_size[1]))
+    }
+  };
+  if !fits
+    || source_size.contains(&0)
+    || max_pixels.is_some_and(|limit| source_size[0].saturating_mul(source_size[1]) > limit)
+  {
+    return None;
+  }
+  let pixels =
+    super::device_independent_bitmap_to_rgb(&dib, DibColorUsage::RgbColors, None).ok()??;
+  Some((pixels, source_size))
+}
+
+/// Lift the recorded color and mask of a matching SRCAND/SRCPAINT pair.
+pub(super) fn classic_emf_masked_bitmap(
+  mask: &EmrBitBlt,
+  color: &EmrStretchDiBits,
+  background: Option<[u8; 3]>,
+  max_pixels: Option<u32>,
+) -> Option<(Vec<u8>, [u32; 2])> {
+  use crate::bitmap::DibColorUsage;
+  use crate::wmf::WmfTernaryRasterOperationCode;
+
+  let identity = XForm {
+    m11: 1.0,
+    m22: 1.0,
+    ..XForm::default()
+  };
+  if color.raster_operation_code() != WmfTernaryRasterOperationCode::SRCPAINT
+    || mask.dest != color.dest
+    || mask.dest_size != color.dest_size
+    || mask.source != PointL::default()
+    || mask.xform_source != identity
+    || mask.color_usage_kind() != Some(DibColorUsage::RgbColors)
+  {
+    return None;
+  }
+  let mask = mask.bitmap.as_ref()?.device_independent_bitmap().ok()?;
+  let header = &mask.info.header;
+  if header.bit_count() != 1
+    || header.width() != color.source.width
+    || header.height().unsigned_abs() != color.source.height as u32
+    || color.dest_size.cx != color.source.width
+    || color.dest_size.cy != color.source.height
+  {
+    return None;
+  }
+  let (color, size) =
+    classic_emf_full_source_pixels(color, max_pixels, ClassicEmfBitmapSource::Exact)?;
+  let mask =
+    super::device_independent_bitmap_to_rgb(&mask, DibColorUsage::RgbColors, None).ok()??;
+  let mut rgba = Vec::with_capacity(color.width * color.height * 4);
+  for (&rgb, &and_mask) in color
+    .rgb
+    .as_chunks::<3>()
+    .0
+    .iter()
+    .zip(mask.rgb.as_chunks::<3>().0)
+  {
+    // A black mask replaces the destination. A white mask and black source
+    // preserve it. A colored palette entry also preserves an identical fill.
+    let alpha = match and_mask {
+      [0, 0, 0] => 255,
+      value if rgb == [0; 3] && (value == [255; 3] || Some(value) == background) => 0,
+      _ => return None,
+    };
+    rgba.extend([rgb[0], rgb[1], rgb[2], alpha]);
+  }
+  let png = super::raster_pixels_to_png(&rgba, size[0], size[1], image::ColorType::Rgba8).ok()?;
+  Some((png, size))
+}
+
+#[cfg(test)]
+#[test]
+fn classic_emf_masked_bitmap_requires_its_colored_destination() {
+  use crate::emf::{BitmapSourceBounds, EmrBitmapBuffer};
+  use crate::types::{ColorRef, RectL, SizeL};
+
+  let dib = |depth: u16, palette: &[u8], bits: &[u8]| {
+    let mut info = vec![0; 40];
+    info[0..4].copy_from_slice(&40u32.to_le_bytes());
+    info[4..8].copy_from_slice(&2i32.to_le_bytes());
+    info[8..12].copy_from_slice(&1i32.to_le_bytes());
+    info[12..14].copy_from_slice(&1u16.to_le_bytes());
+    info[14..16].copy_from_slice(&depth.to_le_bytes());
+    info.extend_from_slice(palette);
+    EmrBitmapBuffer {
+      undefined_space_before_bitmap_info: Vec::new(),
+      bitmap_info: info,
+      undefined_space_before_bitmap_bits: Vec::new(),
+      bitmap_bits: bits.to_vec(),
+    }
+  };
+  let mask = EmrBitBlt {
+    bounds: RectL::default(),
+    dest: PointL::default(),
+    dest_size: SizeL { cx: 2, cy: 1 },
+    raster_operation: 0x0088_00c6,
+    source: PointL::default(),
+    xform_source: XForm {
+      m11: 1.0,
+      m22: 1.0,
+      ..XForm::default()
+    },
+    background_color_source: ColorRef::default(),
+    color_usage: 0,
+    bitmap: Some(dib(1, &[0, 0, 0, 0, 200, 220, 240, 0], &[0x40, 0, 0, 0])),
+    padding: Vec::new(),
+  };
+  let color = EmrStretchDiBits {
+    bounds: mask.bounds,
+    dest: mask.dest,
+    source: BitmapSourceBounds {
+      x: 0,
+      y: 0,
+      width: 2,
+      height: 1,
+    },
+    color_usage: 0,
+    raster_operation: 0x00ee_0086,
+    dest_size: mask.dest_size,
+    bitmap: dib(24, &[], &[3, 2, 1, 0, 0, 0, 0, 0]),
+    padding: Vec::new(),
+  };
+  assert!(classic_emf_masked_bitmap(&mask, &color, None, None).is_none());
+  assert!(classic_emf_masked_bitmap(&mask, &color, Some([240, 220, 200]), Some(1)).is_none());
+  let (png, size) = classic_emf_masked_bitmap(&mask, &color, Some([240, 220, 200]), None)
+    .expect("a matching background permits a binary mask");
+  assert_eq!(size, [2, 1]);
+  assert_eq!(
+    image::load_from_memory(&png).unwrap().to_rgba8().as_raw(),
+    &[1, 2, 3, 255, 0, 0, 0, 0]
+  );
+}
+
+pub(super) fn classic_emf_alpha_bitmap(
+  value: &EmrAlphaBlend,
+  max_pixels: Option<u32>,
+) -> Option<(Vec<u8>, [u32; 2])> {
+  if value.blend_function.blend_operation_kind() != Some(EmrBlendOperation::SourceOver)
+    || value.dest_size.cx <= 0
+    || value.dest_size.cy <= 0
+    || value.xform_source.m12 != 0.0
+    || value.xform_source.m21 != 0.0
+  {
+    return None;
+  }
+  let source = super::emf_alpha_blend_raster(value, max_pixels).ok()??;
+  let width = u32::try_from(source.pixels.width).ok()?;
+  let height = u32::try_from(source.pixels.height).ok()?;
+  let constant = u32::from(value.blend_function.source_constant_alpha);
+  let mut rgba = Vec::with_capacity(source.pixels.width * source.pixels.height * 4);
+  for (index, rgb) in source.pixels.rgb.as_chunks::<3>().0.iter().enumerate() {
+    // MS-EMF's source-alpha DIB channels are already premultiplied. PNG
+    // stores straight RGB. Carry SourceConstantAlpha only in its alpha plane.
+    let alpha = source
+      .source_alpha
+      .as_ref()
+      .map_or(255, |plane| plane[index]);
+    let alpha = u32::from(alpha);
+    rgba.extend(rgb.iter().map(|&channel| {
+      (u32::from(channel) * 255 + alpha / 2)
+        .checked_div(alpha)
+        .unwrap_or(0)
+        .min(255) as u8
+    }));
+    rgba.push(((alpha * constant + 127) / 255) as u8);
+  }
+  let png = super::raster_pixels_to_png(&rgba, width, height, image::ColorType::Rgba8).ok()?;
+  Some((png, [width, height]))
 }
 
 /// Extract a complete EMF+ picture or one overscanning opaque full-source WMF bitmap.
@@ -205,38 +413,22 @@ pub fn extract_metafile_bitmap_picture_with_options(
                   ..XForm::default()
                 }) => {}
             EmfPlusRecordData::SetPixelOffsetMode(value) => {
-              half_pixel_offset = match value.value {
-                0 | 1 | 3 => false,
-                2 | 4 => true,
-                _ => return None,
-              };
+              half_pixel_offset = half_pixel_sampling(value.pixel_offset_mode()?);
             }
             EmfPlusRecordData::ResetWorldTransform
             | EmfPlusRecordData::SetAntiAliasMode(_)
             | EmfPlusRecordData::SetInterpolationMode(_)
             | EmfPlusRecordData::SetCompositingQuality(_) => {}
-            EmfPlusRecordData::DrawImagePoints(value)
-              if !value.apply_effect && value.src_unit == 2 && pixel_units =>
-            {
-              let points = image_points(&value.points)?;
-              if points[0].y != points[1].y || points[0].x != points[2].x {
-                return None;
-              }
-              let rect = RectF {
-                x: points[0].x,
-                y: points[0].y,
-                width: points[1].x - points[0].x,
-                height: points[2].y - points[0].y,
-              };
-              let mut layer = bitmap_layer(
-                &objects,
-                value.image_id,
-                value.image_attributes_id,
-                value.src_rect,
-                rect,
-                surface,
-              )?;
-              layer.half_pixel_offset = half_pixel_offset;
+            EmfPlusRecordData::DrawImagePoints(value) if pixel_units => {
+              let layer =
+                emf_plus_bitmap_picture(&objects, &value, half_pixel_offset, None, |r| {
+                  Some(RectF {
+                    x: (r.x - surface.origin_x) / surface.width as f32,
+                    y: (r.y - surface.origin_y) / surface.height as f32,
+                    width: r.width / surface.width as f32,
+                    height: r.height / surface.height as f32,
+                  })
+                })?;
               if picture.replace(layer).is_some() {
                 return None;
               }
@@ -279,15 +471,27 @@ fn image_points(points: &EmfPlusPointData) -> Option<[PointF; 3]> {
   Some(result)
 }
 
-fn bitmap_layer(
+pub(super) fn half_pixel_sampling(mode: EmfPlusPixelOffsetMode) -> bool {
+  matches!(
+    mode,
+    EmfPlusPixelOffsetMode::HighQuality | EmfPlusPixelOffsetMode::Half
+  )
+}
+
+pub(super) fn emf_plus_bitmap_picture(
   objects: &HashMap<u8, EmfPlusObjectData>,
-  image_id: u8,
-  attributes_id: u32,
-  source: RectF,
-  destination: RectF,
-  surface: super::EmfPlaybackGeometry,
+  value: &EmfPlusDrawImagePointsData,
+  half_pixel_offset: bool,
+  max_pixels: Option<u32>,
+  map: impl Fn(RectF) -> Option<RectF>,
 ) -> Option<MetafileBitmapPicture> {
-  let EmfPlusObjectData::Image(image) = objects.get(&image_id)? else {
+  let RectF {
+    x,
+    y,
+    width,
+    height,
+  } = emf_plus_image_destination(objects, value, map)?;
+  let EmfPlusObjectData::Image(image) = objects.get(&value.image_id)? else {
     return None;
   };
   let EmfPlusImageData::Bitmap(bitmap) = image.parse_image_data().ok()? else {
@@ -296,9 +500,75 @@ fn bitmap_layer(
   let EmfPlusBitmapPayload::Compressed(bitmap) = bitmap.parse_bitmap_data().ok()? else {
     return None;
   };
-  if attributes_id != u32::MAX {
+  let format = image::guess_format(&bitmap.compressed_image_data).ok()?;
+  let content_type = match format {
+    image::ImageFormat::Png => "image/png",
+    image::ImageFormat::Jpeg => "image/jpeg",
+    _ => return None,
+  };
+  let (source_width, source_height) =
+    image::ImageReader::with_format(Cursor::new(&bitmap.compressed_image_data), format)
+      .into_dimensions()
+      .ok()?;
+  if source_width == 0
+    || source_height == 0
+    || max_pixels.is_some_and(|limit| source_width.saturating_mul(source_height) > limit)
+    || value.src_rect
+      != (RectF {
+        x: 0.0,
+        y: 0.0,
+        width: source_width as f32,
+        height: source_height as f32,
+      })
+  {
+    return None;
+  }
+  Some(MetafileBitmapPicture {
+    source_size: [source_width, source_height],
+    half_pixel_offset,
+    bitmap: MetafileBitmapLayer {
+      data: bitmap.compressed_image_data,
+      content_type,
+      x,
+      y,
+      width,
+      height,
+      flip_horizontal: false,
+      flip_vertical: false,
+    },
+  })
+}
+
+pub(super) fn emf_plus_image_destination(
+  objects: &HashMap<u8, EmfPlusObjectData>,
+  value: &EmfPlusDrawImagePointsData,
+  map: impl Fn(RectF) -> Option<RectF>,
+) -> Option<RectF> {
+  if value.apply_effect || value.src_unit_kind() != Some(EmfPlusUnitType::Pixel) {
+    return None;
+  }
+  let [origin, right, bottom] = image_points(&value.points)?;
+  if origin.y != right.y || origin.x != bottom.x {
+    return None;
+  }
+  let rect = map(RectF {
+    x: origin.x,
+    y: origin.y,
+    width: right.x - origin.x,
+    height: bottom.y - origin.y,
+  })?;
+  let RectF {
+    x,
+    y,
+    width,
+    height,
+  } = rect;
+  if ![x, y, width, height].into_iter().all(f32::is_finite) || width <= 0.0 || height <= 0.0 {
+    return None;
+  }
+  if value.image_attributes_id != u32::MAX {
     let EmfPlusObjectData::ImageAttributes(attributes) =
-      objects.get(&u8::try_from(attributes_id).ok()?)?
+      objects.get(&u8::try_from(value.image_attributes_id).ok()?)?
     else {
       return None;
     };
@@ -308,50 +578,5 @@ fn bitmap_layer(
       return None;
     }
   }
-  let format = image::guess_format(&bitmap.compressed_image_data).ok()?;
-  let content_type = match format {
-    image::ImageFormat::Png => "image/png",
-    image::ImageFormat::Jpeg => "image/jpeg",
-    _ => return None,
-  };
-  let (width, height) =
-    image::ImageReader::with_format(Cursor::new(&bitmap.compressed_image_data), format)
-      .into_dimensions()
-      .ok()?;
-  if width == 0
-    || height == 0
-    || source
-      != (RectF {
-        x: 0.0,
-        y: 0.0,
-        width: width as f32,
-        height: height as f32,
-      })
-    || ![
-      destination.x,
-      destination.y,
-      destination.width,
-      destination.height,
-    ]
-    .into_iter()
-    .all(f32::is_finite)
-    || destination.width <= 0.0
-    || destination.height <= 0.0
-  {
-    return None;
-  }
-  Some(MetafileBitmapPicture {
-    source_size: [width, height],
-    half_pixel_offset: false,
-    bitmap: MetafileBitmapLayer {
-      data: bitmap.compressed_image_data,
-      content_type,
-      x: (destination.x - surface.origin_x) / surface.width as f32,
-      y: (destination.y - surface.origin_y) / surface.height as f32,
-      width: destination.width / surface.width as f32,
-      height: destination.height / surface.height as f32,
-      flip_horizontal: false,
-      flip_vertical: false,
-    },
-  })
+  Some(rect)
 }

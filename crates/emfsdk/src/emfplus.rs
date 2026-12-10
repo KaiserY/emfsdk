@@ -9571,13 +9571,11 @@ fn validate_color_matrix_effect(value: &EmfPlusColorMatrixEffect) -> Result<()> 
   // index is the second index in the names used by MS-EMFPLUS. The required
   // zeroes are Matrix_4_0 through Matrix_4_3, not the translation entries
   // Matrix_0_4 through Matrix_3_4.
-  for column in 0..4 {
-    if value.matrix[column][4] != 0.0 {
-      return Err(Error::invalid(
-        0,
-        "ColorMatrixEffect Matrix_4_0 through Matrix_4_3 must be 0.0",
-      ));
-    }
+  if value.matrix[..4].iter().any(|column| column[4] != 0.0) {
+    return Err(Error::invalid(
+      0,
+      "ColorMatrixEffect Matrix_4_0 through Matrix_4_3 must be 0.0",
+    ));
   }
   validate_empty_trailing_data(&value.trailing_data, "ColorMatrixEffect")
 }

@@ -9,14 +9,15 @@ pub struct GdiVerticalDeviceMetrics {
 
 /// Read the exact VDMX record for a square-pixel device and negative LOGFONT height.
 ///
-/// `char_set` is the realized GDI character set. Missing sizes, incompatible
-/// ratios/character sets, and malformed or truncated tables return `None`.
+/// Missing sizes, incompatible ratios, and malformed or truncated tables
+/// return `None`. The retained charset argument does not affect selection on
+/// the Windows font scaler.
 pub fn vdmx_vertical_device_metrics(
   table: &[u8],
   ppem: u16,
-  char_set: u8,
+  _char_set: u8,
 ) -> Option<GdiVerticalDeviceMetrics> {
-  let (entries, start, end) = vdmx_entries(table, char_set)?;
+  let (entries, start, end) = vdmx_entries(table)?;
   if ppem < u16::from(start) || ppem > u16::from(end) {
     return None;
   }
@@ -40,9 +41,7 @@ pub fn vdmx_vertical_device_metrics(
   None
 }
 
-fn vdmx_entries(table: &[u8], char_set: u8) -> Option<(&[u8], u8, u8)> {
-  const ANSI_CHARSET: u8 = 0;
-  const SYMBOL_CHARSET: u8 = 2;
+fn vdmx_entries(table: &[u8]) -> Option<(&[u8], u8, u8)> {
   const HEADER_SIZE: usize = 6;
   const RATIO_SIZE: usize = 4;
   const GROUP_HEADER_SIZE: usize = 4;
@@ -69,19 +68,10 @@ fn vdmx_entries(table: &[u8], char_set: u8) -> Option<(&[u8], u8, u8)> {
   for index in 0..ratio_count {
     let ratio_offset = HEADER_SIZE + index * RATIO_SIZE;
     let ratio = table.get(ratio_offset..ratio_offset + RATIO_SIZE)?;
-    let char_set_matches = match version {
-      // GDI uses the v0 Latin subset for text faces across their supported
-      // code pages, including Eastern European, Greek and Hebrew Arial.
-      // Symbol faces use their own repertoire, and ANSI skips symbol groups.
-      0 => {
-        (ratio[0] == 1 && char_set != SYMBOL_CHARSET) || (ratio[0] == 0 && char_set != ANSI_CHARSET)
-      }
-      // Version 1 uses 1 for the complete repertoire; 0 is additionally
-      // available to ANSI_CHARSET consumers.
-      1 => ratio[0] == 1 || (ratio[0] == 0 && char_set == ANSI_CHARSET),
-      _ => false,
-    };
-    if !char_set_matches {
+    // GDI realizes both VDMX versions using bCharSet=1 groups, including
+    // when the font mapper selects a symbol or non-ANSI charset. Realized
+    // Tahoma falls back to scaled metrics because it only has bCharSet=0.
+    if ratio[0] != 1 {
       continue;
     }
     let aspect_matches = (ratio[1] == 0 && ratio[2] == 0 && ratio[3] == 0)
@@ -106,12 +96,8 @@ fn vdmx_entries(table: &[u8], char_set: u8) -> Option<(&[u8], u8, u8)> {
 
 /// Positive LOGFONT height selects the first matching device cell or the
 /// preceding smaller entry. Above the table range the linear mapper applies.
-pub(crate) fn vdmx_character_height_for_cell(
-  table: &[u8],
-  height: i32,
-  char_set: u8,
-) -> Option<u16> {
-  let (entries, _, _) = vdmx_entries(table, char_set)?;
+pub(crate) fn vdmx_character_height_for_cell(table: &[u8], height: i32) -> Option<u16> {
+  let (entries, _, _) = vdmx_entries(table)?;
   let mut previous = None;
   for entry in entries.as_chunks::<6>().0 {
     let ppem = u16::from_be_bytes([entry[0], entry[1]]);
@@ -142,12 +128,12 @@ mod tests {
       table.extend_from_slice(&top.to_be_bytes());
       table.extend_from_slice(&bottom.to_be_bytes());
     }
-    assert_eq!(vdmx_character_height_for_cell(&table, 11, 0), None);
-    assert_eq!(vdmx_character_height_for_cell(&table, 12, 0), Some(8));
-    assert_eq!(vdmx_character_height_for_cell(&table, 13, 0), Some(9));
-    assert_eq!(vdmx_character_height_for_cell(&table, 14, 0), None);
+    assert_eq!(vdmx_character_height_for_cell(&table, 11), None);
+    assert_eq!(vdmx_character_height_for_cell(&table, 12), Some(8));
+    assert_eq!(vdmx_character_height_for_cell(&table, 13), Some(9));
+    assert_eq!(vdmx_character_height_for_cell(&table, 14), None);
     assert_eq!(
-      vdmx_character_height_for_cell(&table[..table.len() - 1], 13, 0),
+      vdmx_character_height_for_cell(&table[..table.len() - 1], 13),
       None
     );
     assert_eq!(
