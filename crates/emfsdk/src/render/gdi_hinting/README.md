@@ -38,10 +38,9 @@ Differences from the upstream interpreter:
   the first horizontal IUP, the fine-grid outline follows that advance through
   relative/interpolated point dependencies and indirect stem-center constraints.
   A separate graph retains first-parent and first-stem relationships; ordinary
-  IUP still interpolates untouched points afterward. No glyph names or font
-  identities select these rules. An explicit interpolation between both
-  horizontal bearings retains its advance anchor instead of being replaced
-  by independent stem-center normalization.
+  IUP still interpolates untouched points afterward. An explicit
+  interpolation through a horizontal bearing retains its advance anchor
+  alongside its other reference point.
 - IUP multiplies and divides in one operation, retaining exact half-unit ties.
   When both anchors originally coincide, a point at that coordinate follows
   the next contour reference. Ordinary point movement remains enabled after

@@ -6,7 +6,7 @@ use super::EmfPoint;
 use crate::common::SdkEnumValue;
 use crate::emf::{EmfRecordData as Record, EmfRecordType as Kind};
 use crate::types::{PointL, PointS};
-use tiny_skia::{Path, PathBuilder, Point};
+use tiny_skia_path::{Path, PathBuilder, Point};
 
 pub(super) fn point_l(p: PointL) -> EmfPoint {
   EmfPoint { x: p.x, y: p.y }

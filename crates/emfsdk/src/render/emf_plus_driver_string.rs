@@ -140,43 +140,13 @@ pub(super) fn draw(value: &EmfPlusDrawDriverStringData, state: &mut EmfVectorSta
 }
 
 fn paint_outline(state: &mut EmfVectorState, path: &TinySkiaPath, brush: &EmfPlusRenderBrush) {
-  let bounds = path.bounds();
   let canvas = (0, 0, state.width as i32, state.height as i32);
   let clip = state
     .clip_rect
     .map_or(canvas, |clip| intersect_rects(canvas, clip));
-  let (left, top, right, bottom) = intersect_rects(
-    clip,
-    (
-      bounds.left().floor() as i32,
-      bounds.top().floor() as i32,
-      bounds.right().ceil() as i32,
-      bounds.bottom().ceil() as i32,
-    ),
-  );
-  if right <= left || bottom <= top {
-    return;
-  }
-  let Some(mut mask) = tiny_skia::Mask::new((right - left) as u32, (bottom - top) as u32) else {
-    return;
-  };
-  mask.fill_path(
-    path,
-    tiny_skia::FillRule::Winding,
-    true,
-    TinySkiaTransform::from_translate(-(left as f32), -(top as f32)),
-  );
-  for (row, coverages) in mask.data().chunks_exact(mask.width() as usize).enumerate() {
-    let y = top + row as i32;
-    for (col, &coverage) in coverages
-      .iter()
-      .enumerate()
-      .filter(|(_, coverage)| **coverage != 0)
-    {
-      let x = left + col as i32;
-      let ink = brush.color_at(x, y);
-      let alpha = ((u16::from(ink.alpha) * u16::from(coverage) + 127) / 255) as u8;
-      state.set_pixel_with_alpha(x, y, ink.color, alpha);
-    }
-  }
+  path_coverage::visit_antialiased(path, Fill::NonZero, clip, |x, y, coverage| {
+    let ink = brush.color_at(x, y);
+    let alpha = ((u16::from(ink.alpha) * u16::from(coverage) + 127) / 255) as u8;
+    state.set_pixel_with_alpha(x, y, ink.color, alpha);
+  });
 }

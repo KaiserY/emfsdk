@@ -19,9 +19,10 @@ encoding_rs = { workspace = true }
 fontique = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 skrifa = { workspace = true, optional = true }
-tiny-skia = { workspace = true, optional = true }
+tiny-skia-path = { workspace = true, optional = true }
+vello_cpu = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [features]
 default = []
-render = ["dep:fontique", "dep:image", "dep:skrifa", "dep:tiny-skia"]
+render = ["dep:fontique", "dep:image", "dep:skrifa", "dep:tiny-skia-path", "dep:vello_cpu"]

@@ -146,11 +146,10 @@ impl CompatibleWidth {
       } else {
         partner
       };
-      // Interpolation between both horizontal bearings already anchors the
-      // stem to the advance. Keep that explicit metric relationship instead
-      // of replacing it with independent center normalization.
+      // Interpolation through a horizontal bearing anchors the stem to
+      // the advance. Resolve that link together with its other reference.
       if matches!(self.links[reference], Some(Link::Interpolate { a, b, .. })
-        if (a == left && b == left + 1) || (b == left && a == left + 1))
+        if (left..left + 2).contains(&a) || (left..left + 2).contains(&b))
       {
         continue;
       }
@@ -228,4 +227,43 @@ fn interpolate(a: i32, b: i32, numerator: i32, denominator: i32) -> i32 {
     + i128::from(b) * i128::from(numerator))
     / i128::from(denominator))
   .clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn stem_interpolation_keeps_the_right_bearing_as_a_reference() {
+    let mut points = [148, 276, 1160, 1288, 0, 1436, 0, 0]
+      .map(|x| Point::new(F26Dot6::from_bits(x), F26Dot6::ZERO));
+    let mut width = CompatibleWidth::new(
+      points.len(),
+      Some(super::super::CompatibleAdvance {
+        linear: F26Dot6::from_bits(1437),
+        hinted: F26Dot6::from_bits(1408),
+      }),
+    );
+    width.record(1, Link::Shift(0));
+    width.stem(0, 1, true);
+    width.record(
+      2,
+      Link::Interpolate {
+        a: 0,
+        b: 5,
+        numerator: 1295,
+        denominator: 1651,
+      },
+    );
+    width.record(3, Link::Shift(2));
+    width.stem(2, 3, true);
+    width.apply(&mut points);
+    assert_eq!(
+      points[..4]
+        .iter()
+        .map(|point| point.x.to_bits())
+        .collect::<Vec<_>>(),
+      [144, 272, 1137, 1265]
+    );
+  }
 }

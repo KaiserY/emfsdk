@@ -351,8 +351,9 @@ pub(super) fn classic_emf_alpha_bitmap(
 ///
 /// A covering WMF SRCCOPY can extend beyond the viewport. Its returned source
 /// samples and normalized rectangle stay intact; callers clip to that viewport.
-/// Exact-viewport WMF sources retain the separate full-bitmap route and its
-/// established playback-frame placement, without allocating a second PNG here.
+/// Word's paired monochrome mask and color WMF pictures retain both source
+/// planes. Opaque exact-viewport WMF sources use the separate full-bitmap route
+/// and its established playback-frame placement.
 ///
 /// The returned rectangle is normalized to the GDI+ metafile playback surface.
 /// Source pixels remain intact, including their alpha channel. This is not an
@@ -367,7 +368,7 @@ pub fn extract_metafile_bitmap_picture_with_options(
     return super::extract_wmf_bitmap_picture_with_options(
       data,
       options,
-      super::WmfBitmapViewport::Overscan,
+      super::WmfBitmapViewport::Word,
     );
   }
   if options.suppress_bitmap_layers || options.monochrome_dib_palette_override.is_some() {

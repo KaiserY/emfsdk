@@ -66,7 +66,8 @@ typed data.
 cargo add emfsdk --features render
 ```
 
-The minimum supported Rust version is 1.88. The crate uses Rust 2024.
+The crate uses Rust 2024. The minimum supported Rust version is 1.88. The optional
+`render` feature requires Rust 1.89 for Vello CPU.
 
 ## Specifications and testing
 

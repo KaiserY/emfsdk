@@ -6,7 +6,7 @@
 //! implementation is entirely safe Rust and keeps curve subdivision on the
 //! same fixed-point boundary as the rasterizer.
 
-use tiny_skia::{Path, PathSegment, Point};
+use tiny_skia_path::{Path, PathSegment, Point};
 
 const PIXEL_BITS: u32 = 8;
 const ONE_PIXEL: i64 = 1_i64 << PIXEL_BITS;

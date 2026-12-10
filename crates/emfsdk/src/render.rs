@@ -14,10 +14,12 @@ use skrifa::raw::tables::gasp::{Gasp, GaspRangeBehavior};
 use skrifa::raw::types::Tag as FontTableTag;
 use std::{borrow::Cow, collections::HashMap};
 use thiserror::Error;
-use tiny_skia::{
+use tiny_skia_path::{
   Path as TinySkiaPath, PathBuilder as TinySkiaPathBuilder, PathSegment as TinySkiaPathSegment,
   Point as TinySkiaPoint, Stroke as TinySkiaStroke, Transform as TinySkiaTransform,
 };
+
+use vello_cpu::peniko::Fill;
 
 mod area_raster;
 mod bitmap_picture;
@@ -26,6 +28,7 @@ mod emf_plus_driver_string;
 mod gdi_hinting;
 mod gdi_line;
 mod gdi_wide_pen;
+mod path_coverage;
 mod text_layer;
 mod wmf_system_font;
 
@@ -1216,7 +1219,7 @@ pub fn extract_powerpoint_gray_wmf_bitmap_picture(
 #[derive(Clone, Copy)]
 enum WmfBitmapViewport {
   Exact,
-  Overscan,
+  Word,
   PowerPointGray,
 }
 
@@ -1233,11 +1236,15 @@ fn extract_wmf_bitmap_picture_with_options(
     return None;
   }
   let metafile = WmfMetafileRef::from_bytes(data).ok()?;
+  let word = matches!(viewport, WmfBitmapViewport::Word);
   let powerpoint_gray = matches!(viewport, WmfBitmapViewport::PowerPointGray);
   let mut state = WmfSolidRectState::new(&metafile, options.wmf_external_header);
   let mut bitmap = None;
+  let mut preceding_text = false;
+  let mut explicit_mapping = false;
   let mut eof = false;
-  for record in metafile.records() {
+  let mut records = metafile.records();
+  while let Some(record) = records.next() {
     match record.parse_data().ok()? {
       WmfRecordData::Eof(_) => {
         eof = true;
@@ -1253,8 +1260,11 @@ fn extract_wmf_bitmap_picture_with_options(
         state.restore(value.value);
       }
       WmfRecordData::SetMapMode(value)
-        if powerpoint_gray
-          && value.map_mode_kind() == Some(crate::wmf::WmfMapMode::Anisotropic) => {}
+        if (word || powerpoint_gray)
+          && value.map_mode_kind() == Some(crate::wmf::WmfMapMode::Anisotropic) =>
+      {
+        explicit_mapping = true;
+      }
       WmfRecordData::SetWindowOrg(value) => {
         state.window_org_x = i32::from(value.x);
         state.window_org_y = i32::from(value.y);
@@ -1282,8 +1292,10 @@ fn extract_wmf_bitmap_picture_with_options(
       WmfRecordData::ScaleWindowExt(value) => state.scale_window(value),
       WmfRecordData::ScaleViewportExt(value) => state.scale_viewport(value),
       WmfRecordData::StretchDib(value) => {
+        let rop = value.raster_operation_code();
+        let masked = word && !preceding_text && rop == WmfTernaryRasterOperationCode::SRCPAINT;
         if bitmap.is_some()
-          || value.raster_operation_code() != WmfTernaryRasterOperationCode::SRCCOPY
+          || (!masked && rop != WmfTernaryRasterOperationCode::SRCCOPY)
           || value.color_usage_kind() != Some(DibColorUsage::RgbColors)
           || value.x_src != 0
           || value.y_src != 0
@@ -1298,25 +1310,33 @@ fn extract_wmf_bitmap_picture_with_options(
           i32::from(value.dest_width),
           i32::from(value.dest_height),
         )?;
-        // SRCCOPY covers all earlier paint inside the metafile viewport.
-        // The destination may extend beyond it: Word retains the complete DIB
-        // and clips the mapped picture instead of resampling a playback canvas.
-        // Preserve the actual rectangle; an epsilon would hide a real mapping.
+        // Word retains the original DIB and clips overscan at the viewport.
+        // An opaque exact-viewport bitmap uses the full-bitmap replay route.
         let covers_viewport = x <= 0.0 && y <= 0.0 && x + width >= 1.0 && y + height >= 1.0;
+        let exact = (x, y, width, height) == (0.0, 0.0, 1.0, 1.0);
         let accepts_rectangle = match viewport {
-          WmfBitmapViewport::Exact => (x, y, width, height) == (0.0, 0.0, 1.0, 1.0),
-          WmfBitmapViewport::Overscan => {
-            covers_viewport && (x, y, width, height) != (0.0, 0.0, 1.0, 1.0)
-          }
+          WmfBitmapViewport::Exact => exact,
+          WmfBitmapViewport::Word => covers_viewport && (masked || !exact),
           WmfBitmapViewport::PowerPointGray => true,
         };
         if !accepts_rectangle || flip_x || flip_y {
           return None;
         }
-        bitmap = Some((value, [x, y, width, height]));
+        let color = if masked {
+          let WmfRecordData::StretchDib(color) = records.next()?.parse_data().ok()? else {
+            return None;
+          };
+          Some(color)
+        } else {
+          None
+        };
+        bitmap = Some((value, color, [x, y, width, height]));
       }
       WmfRecordData::TextOut(_) | WmfRecordData::ExtTextOut(_)
-        if !powerpoint_gray && bitmap.is_none() => {}
+        if !powerpoint_gray && bitmap.is_none() =>
+      {
+        preceding_text = true;
+      }
       WmfRecordData::Escape(value)
         if value.escape_function == crate::wmf::WmfMetafileEscape::MetaFile.raw() => {}
       WmfRecordData::CreateFontIndirect(_)
@@ -1335,7 +1355,7 @@ fn extract_wmf_bitmap_picture_with_options(
   if !matches!(viewport, WmfBitmapViewport::Exact) && !eof {
     return None;
   }
-  let (bitmap, [mut x, mut y, mut width, mut height]) = bitmap?;
+  let (bitmap, color, [mut x, mut y, mut width, mut height]) = bitmap?;
   let source_size = [bitmap.src_width as u32, bitmap.src_height as u32];
   let png = if powerpoint_gray {
     let reference = options.wmf_image_reference?;
@@ -1360,13 +1380,13 @@ fn extract_wmf_bitmap_picture_with_options(
     width *= sx;
     height *= sy;
     wmf_gray_dib_png(&bitmap, source_size)?
+  } else if let Some(color) = color {
+    wmf_word_masked_stretch_dib_png(&bitmap, &color)?
   } else {
-    let source = packed_dib_to_rgb(&bitmap.dib, DibColorUsage::RgbColors)
-      .ok()
-      .flatten()?;
-    if [source.width, source.height] != source_size.map(|count| count as usize) {
+    if explicit_mapping {
       return None;
     }
+    let source = wmf_full_stretch_dib_source(&bitmap)?;
     rgb_to_png(&source.rgb, source_size[0], source_size[1]).ok()?
   };
   Some(MetafileBitmapPicture {
@@ -2753,6 +2773,29 @@ struct WmfMaskedBitmapPair {
   alpha_is_mask_value: bool,
 }
 
+impl WmfMaskedBitmapPair {
+  fn to_png(&self) -> Option<Vec<u8>> {
+    let mut rgba =
+      Vec::with_capacity(self.source.width * self.source.height * BGRA_BYTES_PER_PIXEL);
+    for (source, mask) in self
+      .source
+      .rgb
+      .as_chunks::<RGB_BYTES_PER_PIXEL>()
+      .0
+      .iter()
+      .zip(self.mask.rgb.as_chunks::<RGB_BYTES_PER_PIXEL>().0.iter())
+    {
+      rgba.extend_from_slice(source);
+      rgba.push(if self.alpha_is_mask_value {
+        mask[0]
+      } else {
+        u8::MAX - mask[0]
+      });
+    }
+    rgba_to_png(&rgba, self.source.width as u32, self.source.height as u32).ok()
+  }
+}
+
 fn same_wmf_dib_geometry(
   first: &crate::wmf::WmfDibStretchBltRecord,
   second: &crate::wmf::WmfDibStretchBltRecord,
@@ -2843,20 +2886,7 @@ fn wmf_stretch_dib_masked_bitmap_pair(
   // on their independent-record path.
   if first.raster_operation_code() != WmfTernaryRasterOperationCode::SRCAND
     || second.raster_operation_code() != WmfTernaryRasterOperationCode::SRCINVERT
-    || first.color_usage_kind() != Some(DibColorUsage::RgbColors)
-    || second.color_usage_kind() != Some(DibColorUsage::RgbColors)
-    || first.src_width <= 0
-    || first.src_height <= 0
-    || first.dest_width <= 0
-    || first.dest_height <= 0
-    || first.x_dest != second.x_dest
-    || first.y_dest != second.y_dest
-    || first.dest_width != second.dest_width
-    || first.dest_height != second.dest_height
-    || first.x_src != second.x_src
-    || first.y_src != second.y_src
-    || first.src_width != second.src_width
-    || first.src_height != second.src_height
+    || !matching_rgb_stretch_dib_rects(first, second)
   {
     return None;
   }
@@ -2876,6 +2906,63 @@ fn wmf_stretch_dib_masked_bitmap_pair(
   })
 }
 
+fn matching_rgb_stretch_dib_rects(
+  first: &crate::wmf::WmfStretchDibRecord,
+  second: &crate::wmf::WmfStretchDibRecord,
+) -> bool {
+  first.color_usage_kind() == Some(DibColorUsage::RgbColors)
+    && second.color_usage_kind() == Some(DibColorUsage::RgbColors)
+    && first.src_width > 0
+    && first.src_height > 0
+    && first.dest_width > 0
+    && first.dest_height > 0
+    && first.x_dest == second.x_dest
+    && first.y_dest == second.y_dest
+    && first.dest_width == second.dest_width
+    && first.dest_height == second.dest_height
+    && first.x_src == second.x_src
+    && first.y_src == second.y_src
+    && first.src_width == second.src_width
+    && first.src_height == second.src_height
+}
+
+fn wmf_full_stretch_dib_source(value: &crate::wmf::WmfStretchDibRecord) -> Option<RasterPixels> {
+  let source = packed_dib_to_rgb(&value.dib, DibColorUsage::RgbColors)
+    .ok()
+    .flatten()?;
+  ([source.width, source.height] == [value.src_width as usize, value.src_height as usize])
+    .then_some(source)
+}
+
+// Word's fixed output preserves the SRCPAINT mask as alpha and the SRCAND
+// color plane at source resolution, including colors under transparent pixels.
+fn wmf_word_masked_stretch_dib_png(
+  mask: &crate::wmf::WmfStretchDibRecord,
+  color: &crate::wmf::WmfStretchDibRecord,
+) -> Option<Vec<u8>> {
+  if color.raster_operation_code() != WmfTernaryRasterOperationCode::SRCAND
+    || !matching_rgb_stretch_dib_rects(mask, color)
+  {
+    return None;
+  }
+  let (info, _) =
+    crate::DibBitmapInfo::read_packed_prefix_from_slice(&mask.dib, DibColorUsage::RgbColors)
+      .ok()?;
+  if info.header.bit_count() != 1 {
+    return None;
+  }
+  let mask = wmf_full_stretch_dib_source(mask)?;
+  if !is_binary_monochrome_raster(&mask) {
+    return None;
+  }
+  WmfMaskedBitmapPair {
+    source: wmf_full_stretch_dib_source(color)?,
+    mask,
+    alpha_is_mask_value: true,
+  }
+  .to_png()
+}
+
 fn wmf_masked_bitmap_layer(
   state: &WmfSolidRectState,
   first: &crate::wmf::WmfDibStretchBltRecord,
@@ -2888,25 +2975,8 @@ fn wmf_masked_bitmap_layer(
     i32::from(first.dest_width),
     i32::from(first.dest_height),
   )?;
-  let mut rgba = Vec::with_capacity(pair.source.width * pair.source.height * BGRA_BYTES_PER_PIXEL);
-  for (source, mask) in pair
-    .source
-    .rgb
-    .as_chunks::<RGB_BYTES_PER_PIXEL>()
-    .0
-    .iter()
-    .zip(pair.mask.rgb.as_chunks::<RGB_BYTES_PER_PIXEL>().0.iter())
-  {
-    rgba.extend_from_slice(source);
-    rgba.push(if pair.alpha_is_mask_value {
-      mask[0]
-    } else {
-      u8::MAX - mask[0]
-    });
-  }
-  let data = rgba_to_png(&rgba, pair.source.width as u32, pair.source.height as u32).ok()?;
   Some(MetafileBitmapLayer {
-    data,
+    data: pair.to_png()?,
     content_type: "image/png",
     x,
     y,
@@ -3947,7 +4017,7 @@ struct EmfVectorState {
   fonts: std::collections::HashMap<u32, EmfFont>,
   current_brush: Option<EmfColor>,
   current_brush_is_solid: bool,
-  path_fill_rule: tiny_skia::FillRule,
+  path_fill_rule: Fill,
   current_pen: Option<EmfPen>,
   current_font: Option<u32>,
   current_pos: EmfPoint,
@@ -3985,7 +4055,7 @@ struct EmfVectorSnapshot {
   emf_plus_page_scale: f32,
   current_brush: Option<EmfColor>,
   current_brush_is_solid: bool,
-  path_fill_rule: tiny_skia::FillRule,
+  path_fill_rule: Fill,
   current_pen: Option<EmfPen>,
   current_font: Option<u32>,
   current_pos: EmfPoint,
@@ -6539,7 +6609,7 @@ impl EmfVectorState {
       fonts: std::collections::HashMap::new(),
       current_brush: None,
       current_brush_is_solid: false,
-      path_fill_rule: tiny_skia::FillRule::EvenOdd,
+      path_fill_rule: Fill::EvenOdd,
       current_pen: Some(EmfPen {
         color: EmfColor { r: 0, g: 0, b: 0 },
         alpha: u8::MAX,
@@ -6972,21 +7042,8 @@ impl EmfVectorState {
     image: &RasterPixels,
     mask: &RasterPixels,
   ) {
-    let (mapped_left, mapped_top) = self.map_point(EmfPoint {
-      x: dest_x,
-      y: dest_y,
-    });
-    let (mapped_right, mapped_bottom) = self.map_point(EmfPoint {
-      x: dest_x + dest_width,
-      y: dest_y + dest_height,
-    });
-    // Masked blits use LPtoDP for both corners. Its POINTFIX intermediate
-    // rounds positions like 7.47 to 7.5 before the device pixel conversion.
-    // Both the one-bit mask and the filtered source share these endpoints.
-    let left = gdi_device_coordinate(mapped_left.min(mapped_right)) as i32;
-    let top = gdi_device_coordinate(mapped_top.min(mapped_bottom)) as i32;
-    let right = gdi_device_coordinate(mapped_left.max(mapped_right)) as i32;
-    let bottom = gdi_device_coordinate(mapped_top.max(mapped_bottom)) as i32;
+    let [left, top, right, bottom] =
+      self.blt_pixel_rect(dest_x, dest_y, dest_x + dest_width, dest_y + dest_height);
     let width = (right - left).max(1) as usize;
     let height = (bottom - top).max(1) as usize;
     let interpolate = width != image.width || height != image.height;
@@ -7018,6 +7075,18 @@ impl EmfVectorState {
     }
   }
 
+  fn blt_pixel_rect(&self, left: i32, top: i32, right: i32, bottom: i32) -> [i32; 4] {
+    let (x0, y0) = self.map_point(EmfPoint { x: left, y: top });
+    let (x1, y1) = self.map_point(EmfPoint {
+      x: right,
+      y: bottom,
+    });
+    // PatBlt and masked blits transform both corners through LPtoDP.
+    // Its POINTFIX intermediate rounds 7.47 to 7.5 before integer conversion.
+    [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]
+      .map(|coordinate| gdi_device_coordinate(coordinate) as i32)
+  }
+
   fn fill_rect_with_rop(
     &mut self,
     left: i32,
@@ -7031,20 +7100,11 @@ impl EmfVectorState {
       None if rop.uses_pattern() || rop.uses_source() => return,
       None => EmfColor { r: 0, g: 0, b: 0 },
     };
-    let (mapped_left, mapped_top) = self.map_point(EmfPoint { x: left, y: top });
-    let (mapped_right, mapped_bottom) = self.map_point(EmfPoint {
-      x: right,
-      y: bottom,
-    });
-    let left = mapped_left.min(mapped_right).round().max(0.0) as i32;
-    let top = mapped_top.min(mapped_bottom).round().max(0.0) as i32;
-    let right = mapped_left.max(mapped_right).round().min(self.width as f32) as i32;
-    let bottom = mapped_top
-      .max(mapped_bottom)
-      .round()
-      .min(self.height as f32) as i32;
-    for y in top..bottom {
-      for x in left..right {
+    let [left, top, right, bottom] = self.blt_pixel_rect(left, top, right, bottom);
+    let width = i32::try_from(self.width).unwrap_or(i32::MAX);
+    let height = i32::try_from(self.height).unwrap_or(i32::MAX);
+    for y in top.max(0)..bottom.min(height) {
+      for x in left.max(0)..right.min(width) {
         if let Some(color) = self.apply_raster_op(x, y, brush, rop) {
           self.set_pixel(x, y, color);
         }
@@ -7960,7 +8020,7 @@ impl EmfVectorState {
     self.emf_plus_page_scale = 1.0;
     self.current_brush = None;
     self.current_brush_is_solid = false;
-    self.path_fill_rule = tiny_skia::FillRule::EvenOdd;
+    self.path_fill_rule = Fill::EvenOdd;
     self.current_pen = Some(EmfPen {
       color: EmfColor { r: 0, g: 0, b: 0 },
       alpha: u8::MAX,
@@ -8253,32 +8313,19 @@ impl EmfVectorState {
     points.iter().map(|&p| self.map_gdi_fill_point(p)).collect()
   }
 
-  fn fill_device_path(&mut self, path: &tiny_skia::Path) {
+  fn fill_device_path(&mut self, path: &TinySkiaPath) {
     let Some(brush) = self.current_brush else {
       return;
     };
-    let bounds = path.bounds();
-    let left = (bounds.left().floor() as usize).min(self.width);
-    let top = (bounds.top().floor() as usize).min(self.height);
-    let right = (bounds.right().ceil() as usize).min(self.width);
-    let bottom = (bounds.bottom().ceil() as usize).min(self.height);
-    let width = right - left;
-    let Some(mut mask) = tiny_skia::Mask::new(width as u32, (bottom - top) as u32) else {
-      return;
-    };
-    mask.fill_path(
-      path,
-      self.path_fill_rule,
-      false,
-      tiny_skia::Transform::from_translate(-(left as f32), -(top as f32)),
-    );
-    for (y, row) in mask.data().chunks_exact(width).enumerate() {
-      for (x, &covered) in row.iter().enumerate() {
-        if covered != 0 {
-          self.set_vector_pixel((left + x) as i32, (top + y) as i32, brush);
-        }
+    let canvas = (0, 0, self.width as i32, self.height as i32);
+    let clip = self
+      .clip_rect
+      .map_or(canvas, |clip| intersect_rects(canvas, clip));
+    path_coverage::visit_aliased(path, self.path_fill_rule, clip, |y, start, end| {
+      for x in start..end {
+        self.set_vector_pixel(x as i32, y as i32, brush);
       }
-    }
+    });
   }
 
   fn fill_polygon(&mut self, points: &[EmfPoint]) {
@@ -8402,7 +8449,7 @@ impl EmfVectorState {
     let contours = mapped.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let width = self.width;
     let height = self.height;
-    visit_path_scanline_spans(&contours, width, height, |y, start, end| {
+    visit_path_scanline_spans(&contours, width, height, Fill::EvenOdd, |y, start, end| {
       for x in start..end {
         self.set_vector_pixel(x as i32, y as i32, color);
       }
@@ -8462,7 +8509,7 @@ impl EmfVectorState {
     let contours = mapped.iter().map(Vec::as_slice).collect::<Vec<_>>();
     let width = self.width;
     let height = self.height;
-    visit_path_scanline_spans(&contours, width, height, |y, start, end| {
+    visit_path_scanline_spans(&contours, width, height, Fill::EvenOdd, |y, start, end| {
       for x in start..end {
         let color = brush.color_at(x as i32, y as i32);
         self.set_pixel_with_alpha(x as i32, y as i32, color.color, color.alpha);
@@ -8664,53 +8711,24 @@ impl EmfVectorState {
     }) else {
       return;
     };
-    self.paint_antialiased_path(&contour, tiny_skia::FillRule::Winding, pen.color, alpha);
+    self.paint_antialiased_path(&contour, Fill::NonZero, pen.color, alpha);
   }
 
   fn paint_antialiased_path(
     &mut self,
-    path: &tiny_skia::Path,
-    rule: tiny_skia::FillRule,
+    path: &TinySkiaPath,
+    rule: Fill,
     color: EmfColor,
     alpha: u8,
   ) {
-    let bounds = path.bounds();
     let extent = (0, 0, self.width as i32, self.height as i32);
     let clip = self
       .clip_rect
       .map_or(extent, |clip| intersect_rects(extent, clip));
-    let (left, top, right, bottom) = intersect_rects(
-      clip,
-      (
-        bounds.left().floor() as i32,
-        bounds.top().floor() as i32,
-        bounds.right().ceil() as i32,
-        bounds.bottom().ceil() as i32,
-      ),
-    );
-    if right <= left || bottom <= top {
-      return;
-    }
-    let width = (right - left) as u32;
-    let Some(mut mask) = tiny_skia::Mask::new(width, (bottom - top) as u32) else {
-      return;
-    };
-    mask.fill_path(
-      path,
-      rule,
-      true,
-      TinySkiaTransform::from_translate(-(left as f32), -(top as f32)),
-    );
-    for (y, row) in mask.data().chunks_exact(width as usize).enumerate() {
-      for (x, &coverage) in row
-        .iter()
-        .enumerate()
-        .filter(|&(_, &coverage)| coverage != 0)
-      {
-        let covered_alpha = (u16::from(coverage) * u16::from(alpha) / 255) as u8;
-        self.set_pixel_with_alpha(left + x as i32, top + y as i32, color, covered_alpha);
-      }
-    }
+    path_coverage::visit_antialiased(path, rule, clip, |x, y, coverage| {
+      let covered_alpha = (u16::from(coverage) * u16::from(alpha) / 255) as u8;
+      self.set_pixel_with_alpha(x, y, color, covered_alpha);
+    });
   }
 
   fn mark_line_coverage(&self, a: EmfPoint, b: EmfPoint, pen: EmfPen, coverage: &mut [bool]) {
@@ -8741,7 +8759,7 @@ impl EmfVectorState {
           path.stroke(
             &TinySkiaStroke {
               width: 1.0,
-              line_cap: tiny_skia::LineCap::Round,
+              line_cap: tiny_skia_path::LineCap::Round,
               ..Default::default()
             },
             width.max(height),
@@ -8751,22 +8769,15 @@ impl EmfVectorState {
       else {
         return;
       };
-      let Some(mut mask) = tiny_skia::Mask::new(self.width as u32, self.height as u32) else {
-        return;
-      };
-      mask.fill_path(
+      path_coverage::visit_aliased(
         &path,
-        tiny_skia::FillRule::Winding,
-        false,
-        TinySkiaTransform::identity(),
+        Fill::NonZero,
+        (left, top, right, bottom),
+        |y, start, end| {
+          let row = y * self.width;
+          coverage[row + start..row + end].fill(true);
+        },
       );
-      for y in top..bottom {
-        let row = y as usize * self.width;
-        for x in left..right {
-          let index = row + x as usize;
-          coverage[index] |= mask.data()[index] != 0;
-        }
-      }
       return;
     }
     if pen.width_space == EmfPenWidthSpace::CosmeticDevice {
@@ -9039,7 +9050,7 @@ fn decode_vector_emf_as_png_with_dc_mode(
       let mut current = state.current_pos;
       let action = bracket.record(&record, &mut current, |p| {
         let (x, y) = state.map_gdi_fill_point(p);
-        (x.is_finite() && y.is_finite()).then_some(tiny_skia::Point::from_xy(x, y))
+        (x.is_finite() && y.is_finite()).then_some(tiny_skia_path::Point::from_xy(x, y))
       });
       state.current_pos = current;
       if !bracket.has_path() {
@@ -9060,8 +9071,8 @@ fn decode_vector_emf_as_png_with_dc_mode(
     match record_type {
       kind if kind == crate::emf::EmfRecordType::SetPolyfillMode.raw() && record_size >= 12 => {
         match read_u32(data, pos + 8)? {
-          1 => state.path_fill_rule = tiny_skia::FillRule::EvenOdd,
-          2 => state.path_fill_rule = tiny_skia::FillRule::Winding,
+          1 => state.path_fill_rule = Fill::EvenOdd,
+          2 => state.path_fill_rule = Fill::NonZero,
           _ => {}
         }
       }
@@ -10431,7 +10442,7 @@ impl WmfRenderState {
           b: 255,
         }),
         current_brush_is_solid: true,
-        path_fill_rule: tiny_skia::FillRule::EvenOdd,
+        path_fill_rule: Fill::EvenOdd,
         current_pen: Some(EmfPen {
           color: EmfColor { r: 0, g: 0, b: 0 },
           alpha: u8::MAX,
@@ -10743,23 +10754,11 @@ impl WmfRenderState {
     let Some(pattern) = self.current_pattern_brush.as_ref() else {
       return false;
     };
-    let (mapped_left, mapped_top) = self.canvas.map_point(EmfPoint { x: left, y: top });
-    let (mapped_right, mapped_bottom) = self.canvas.map_point(EmfPoint {
-      x: right,
-      y: bottom,
-    });
-    let left = mapped_left.min(mapped_right).round().max(0.0) as i32;
-    let top = mapped_top.min(mapped_bottom).round().max(0.0) as i32;
-    let right = mapped_left
-      .max(mapped_right)
-      .round()
-      .min(self.canvas.width as f32) as i32;
-    let bottom = mapped_top
-      .max(mapped_bottom)
-      .round()
-      .min(self.canvas.height as f32) as i32;
-    for y in top..bottom {
-      for x in left..right {
+    let [left, top, right, bottom] = self.canvas.blt_pixel_rect(left, top, right, bottom);
+    let width = i32::try_from(self.canvas.width).unwrap_or(i32::MAX);
+    let height = i32::try_from(self.canvas.height).unwrap_or(i32::MAX);
+    for y in top.max(0)..bottom.min(height) {
+      for x in left.max(0)..right.min(width) {
         let brush = pattern.color_at(x, y, self.text_color, self.background_color);
         if let Some(color) = self
           .canvas
@@ -13878,13 +13877,20 @@ fn visit_polygon_scanline_spans(
   height: usize,
   visit: impl FnMut(usize, usize, usize),
 ) {
-  visit_path_scanline_spans(std::slice::from_ref(&points), width, height, visit);
+  visit_path_scanline_spans(
+    std::slice::from_ref(&points),
+    width,
+    height,
+    Fill::EvenOdd,
+    visit,
+  );
 }
 
 fn visit_path_scanline_spans(
   contours: &[&[(f32, f32)]],
   width: usize,
   height: usize,
+  fill: Fill,
   mut visit: impl FnMut(usize, usize, usize),
 ) {
   if width == 0 || height == 0 {
@@ -13921,21 +13927,27 @@ fn visit_path_scanline_spans(
         let (x2, y2) = points[(index + 1) % points.len()];
         if (y1 <= scan_y && y2 > scan_y) || (y2 <= scan_y && y1 > scan_y) {
           let t = (scan_y - y1) / (y2 - y1);
-          intersections.push(x1 + t * (x2 - x1));
+          let winding = if y2 > y1 { 1 } else { -1 };
+          intersections.push((x1 + t * (x2 - x1), winding));
         }
       }
     }
-    intersections.sort_by(|a, b| a.total_cmp(b));
-    for pair in intersections.as_chunks::<2>().0 {
-      // Sample coverage at pixel centers and keep the trailing polygon edge
-      // half-open. Adjacent polygons emitted for GDI gradients share that
-      // edge; rounding both intersections outward paints it twice, which is
-      // visibly wrong under R2_XORPEN.
-      let start_x = (pair[0] - 0.5).ceil().max(0.0).min(width as f32) as usize;
-      let end_x = (pair[1] - 0.5).ceil().max(0.0).min(width as f32) as usize;
-      if end_x > start_x {
+    intersections.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut winding = 0_i32;
+    let mut start_x = 0;
+    for &(x, change) in &intersections {
+      // Keep the trailing edge half-open, including where GDI gradient
+      // polygons meet under R2_XORPEN.
+      let end_x = (x - 0.5).ceil().max(0.0).min(width as f32) as usize;
+      let inside = match fill {
+        Fill::EvenOdd => winding & 1 != 0,
+        Fill::NonZero => winding != 0,
+      };
+      if inside && end_x > start_x {
         visit(y, start_x, end_x);
       }
+      winding += change;
+      start_x = end_x;
     }
   }
 }
@@ -16999,6 +17011,71 @@ mod tests {
       ignored_zero_header,
       extract_metafile_solid_rects(&bytes, Some("image/x-wmf"))
     );
+  }
+
+  #[test]
+  fn word_wmf_bitmap_picture_preserves_a_full_source_mask_pair() {
+    let mut file = WmfMetafile::from_bytes(&copy_bitmap_wmf()).unwrap();
+    let mask = crate::wmf::WmfStretchDibRecord {
+      raster_operation: WmfTernaryRasterOperationCode::SRCPAINT.canonical_raw(),
+      color_usage: DibColorUsage::RgbColors.wmf_raw(),
+      src_height: 1,
+      src_width: 2,
+      y_src: 0,
+      x_src: 0,
+      dest_height: 2,
+      dest_width: 4,
+      y_dest: 0,
+      x_dest: 0,
+      dib: two_pixel_monochrome_dib(0x80),
+    };
+    let color = crate::wmf::WmfStretchDibRecord {
+      raster_operation: WmfTernaryRasterOperationCode::SRCAND.canonical_raw(),
+      dib: two_pixel_color_dib(),
+      ..mask.clone()
+    };
+    file.records.splice(
+      1..2,
+      [
+        WmfRecordData::StretchDib(mask).to_record().unwrap(),
+        WmfRecordData::StretchDib(color).to_record().unwrap(),
+      ],
+    );
+    file.records.insert(
+      0,
+      WmfRecordData::SetMapMode(crate::wmf::WmfU16Record {
+        value: crate::wmf::WmfMapMode::Anisotropic.raw(),
+        reserved: Vec::new(),
+      })
+      .to_record()
+      .unwrap(),
+    );
+    let options = RenderOptions::default();
+    let extract = |file: &WmfMetafile| {
+      extract_metafile_bitmap_picture_with_options(&file.to_bytes().unwrap(), options)
+    };
+    let picture = extract(&file).unwrap();
+    assert_eq!(picture.source_size, [2, 1]);
+    assert_eq!((picture.bitmap.width, picture.bitmap.height), (1.0, 1.0));
+    let pixels = image::load_from_memory(&picture.bitmap.data)
+      .unwrap()
+      .to_rgba8();
+    assert_eq!(pixels.get_pixel(0, 0).0, [255, 0, 0, 255]);
+    assert_eq!(pixels.get_pixel(1, 0).0, [0, 255, 0, 0]);
+
+    // A clip before the pair prevents it from representing the whole picture.
+    file.records.insert(
+      2,
+      WmfRecordData::IntersectClipRect(crate::wmf::WmfRectRecord {
+        left: 0,
+        top: 0,
+        right: 1,
+        bottom: 1,
+      })
+      .to_record()
+      .unwrap(),
+    );
+    assert!(extract(&file).is_none());
   }
 
   #[test]
@@ -20134,7 +20211,7 @@ mod tests {
     let inner = [(2.0, 2.0), (4.0, 2.0), (4.0, 4.0), (2.0, 4.0)];
     let mut filled = [[false; 6]; 6];
 
-    visit_path_scanline_spans(&[&outer, &inner], 6, 6, |y, start, end| {
+    visit_path_scanline_spans(&[&outer, &inner], 6, 6, Fill::EvenOdd, |y, start, end| {
       filled[y][start..end].fill(true);
     });
 
@@ -20142,6 +20219,11 @@ mod tests {
     assert!(!filled[2][2]);
     assert!(!filled[3][3]);
     assert!(filled[4][4]);
+
+    visit_path_scanline_spans(&[&outer, &inner], 6, 6, Fill::NonZero, |y, start, end| {
+      filled[y][start..end].fill(true);
+    });
+    assert!(filled.into_iter().flatten().all(|pixel| pixel));
   }
 
   #[test]

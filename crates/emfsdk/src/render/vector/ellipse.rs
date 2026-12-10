@@ -38,8 +38,8 @@ impl Ellipse {
     &self,
     arc: Option<&EmrArc>,
     direction: EmrArcDirection,
-    map: impl Fn(f32, f32) -> Option<tiny_skia::Point>,
-  ) -> Option<tiny_skia::Path> {
+    map: impl Fn(f32, f32) -> Option<tiny_skia_path::Point>,
+  ) -> Option<tiny_skia_path::Path> {
     let sign = if direction == EmrArcDirection::Clockwise {
       1.0
     } else {
@@ -66,7 +66,7 @@ impl Ellipse {
     };
     let (mut sin, mut cos) = start.sin_cos();
     let begin = point(cos, sin)?;
-    let mut builder = tiny_skia::PathBuilder::new();
+    let mut builder = tiny_skia_path::PathBuilder::new();
     builder.move_to(begin.x, begin.y);
     for index in 1..=steps {
       let (end_sin, end_cos) = (start + index as f32 * step).sin_cos();

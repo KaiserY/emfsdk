@@ -67,7 +67,7 @@ pub struct MetafileVectorFill {
 pub enum MetafileFillOperation {
   Polygon(MetafileVectorFill),
   Path {
-    path: tiny_skia::Path,
+    path: tiny_skia_path::Path,
     color: [u8; 3],
     fill_rule: MetafileVectorFillRule,
   },
@@ -111,7 +111,7 @@ pub enum MetafileVectorDraw {
     excluded_clip: Option<[f32; 4]>,
   },
   Curve {
-    path: tiny_skia::Path,
+    path: tiny_skia_path::Path,
     fill: Option<[u8; 3]>,
     stroke: Option<MetafileCurveStroke>,
     clip: Option<[f32; 4]>,
@@ -1208,7 +1208,7 @@ impl VectorInterpreter {
       if center_arc {
         point = mapping.offset_to_pixel_center(point);
       }
-      Some(tiny_skia::Point::from_xy(point.x, point.y))
+      Some(tiny_skia_path::Point::from_xy(point.x, point.y))
     }) else {
       return false;
     };
@@ -1767,7 +1767,7 @@ fn extract_emf_interpreter(
       let mapping = interpreter.graphics.mapping;
       let action = path.record(&record, &mut interpreter.graphics.current_pos, |p| {
         let point = mapping.map_point(p)?;
-        Some(tiny_skia::Point::from_xy(point.x, point.y))
+        Some(tiny_skia_path::Point::from_xy(point.x, point.y))
       });
       match action {
         super::classic_path::Action::Consumed => continue,
