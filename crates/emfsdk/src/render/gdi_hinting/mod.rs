@@ -127,7 +127,7 @@ impl<'a> Outlines<'a> {
 ///
 /// This measures at an integer pixel height with no transform or font simulation.
 /// It does not shape text, add character spacing, or apply line justification.
-/// Instruction-free composites can inherit an untransformed component with
+/// Composites can inherit an untransformed component with
 /// `USE_MY_METRICS`. Instructed composites with offset-positioned, unit-axis
 /// reflected children and their own metrics execute their parent program after
 /// their children. Other composites, unsupported fonts and interpreter errors
@@ -293,11 +293,6 @@ impl GdiHinting {
     let glyf = font.glyf().ok()?;
     let loca = font.loca(None).ok()?;
     if let Some(Glyph::Composite(glyph)) = loca.get_glyf(id, &glyf).ok()? {
-      if glyph.instructions().is_some_and(|code| !code.is_empty()) {
-        return self
-          .hint_natural_composite(font, id, depth)
-          .map(|glyph| glyph.advance);
-      }
       let mut metrics_component = None;
       for component in glyph.components() {
         if component
@@ -310,10 +305,15 @@ impl GdiHinting {
           metrics_component = Some(component.glyph);
         }
       }
-      // The inherited advance includes the component's instructions. Translation
-      // and other decorative components do not change it. Do not substitute the
-      // parent's hmtx width or run the component at the parent's advance.
-      return self.natural_advance(font, metrics_component?.into(), depth + 1);
+      // DirectWrite keeps the selected child's hinted advance even when
+      // the parent program moves its own phantom points. Placement affects
+      // the outline only, so a width query can skip the parent entirely.
+      if let Some(component) = metrics_component {
+        return self.natural_advance(font, component.into(), depth + 1);
+      }
+      return self
+        .hint_natural_composite(font, id, depth)
+        .map(|glyph| glyph.advance);
     }
     self.hint_simple(font, id, false).map(|glyph| glyph.advance)
   }

@@ -45,10 +45,7 @@ pub(super) fn classic_pen(value: &EmrCreatePen) -> VectorPen {
   if value.pen_line_style_kind() == Some(EmrPenLineStyle::Null) {
     return VectorPen::Null;
   }
-  if value.pen_line_style_kind() != Some(EmrPenLineStyle::Solid)
-    || value.pen_reserved_bits() != 0
-    || value.width.y != 0
-  {
+  if value.pen_line_style_kind() != Some(EmrPenLineStyle::Solid) || value.pen_reserved_bits() != 0 {
     return VectorPen::Unsupported;
   }
   let color = color(value.color);
@@ -120,7 +117,10 @@ struct Stroke {
 fn stroke(interpreter: &mut VectorInterpreter) -> Option<Option<Stroke>> {
   let pen = match interpreter.graphics.pen {
     VectorPen::Null => return Some(None),
-    VectorPen::Unsupported | VectorPen::WmfLogical { .. } | VectorPen::DottedCosmetic(_) => {
+    VectorPen::Unsupported
+    | VectorPen::Logical { .. }
+    | VectorPen::DottedCosmetic(_)
+    | VectorPen::Hairline(_) => {
       return None;
     }
     VectorPen::SolidCosmetic(color) => Pen {
@@ -158,6 +158,13 @@ fn stroke(interpreter: &mut VectorInterpreter) -> Option<Option<Stroke>> {
       _ => MetafileVectorLineCap::Flat,
     },
     cosmetic_line: state.cosmetic_line,
+  }))
+}
+
+pub(super) fn curve(interpreter: &mut VectorInterpreter) -> Option<Option<MetafileCurveStroke>> {
+  Some(stroke(interpreter)?.map(|pen| MetafileCurveStroke {
+    color: pen.color,
+    width: pen.width,
   }))
 }
 

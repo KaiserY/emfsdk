@@ -1192,27 +1192,36 @@ impl EmfPlusObjectAssembler {
     &mut self,
     fragment: EmfPlusObjectRecordData,
   ) -> Result<Option<EmfPlusObjectRecordData>> {
-    self.push_with_validation(fragment, true)
+    self.assemble(fragment, true, |object| {
+      object.parse_object_data()?;
+      Ok(object)
+    })
   }
 
-  pub(crate) fn push_relaxed(
+  /// Assemble the next fragment for playback and return its object-table
+  /// index and decoded value when complete. Tolerate producer extensions,
+  /// while enforcing fragment identity and the declared total byte count.
+  /// Use [Self::push] to validate and retain the encoded object instead.
+  pub fn push_for_playback(
     &mut self,
     fragment: EmfPlusObjectRecordData,
-  ) -> Result<Option<EmfPlusObjectRecordData>> {
-    self.push_with_validation(fragment, false)
+  ) -> Result<Option<(u8, EmfPlusObjectData)>> {
+    self.assemble(fragment, false, |object| {
+      Ok((object.object_id, object.parse_object_data_relaxed()?))
+    })
   }
 
-  fn push_with_validation(
+  fn assemble<T>(
     &mut self,
     fragment: EmfPlusObjectRecordData,
-    validate_semantics: bool,
-  ) -> Result<Option<EmfPlusObjectRecordData>> {
+    require_terminal_flag: bool,
+    decode: impl FnOnce(EmfPlusObjectRecordData) -> Result<T>,
+  ) -> Result<Option<T>> {
     validate_emf_plus_object_fragment(&fragment)?;
 
     if self.pending.is_none() {
       if !fragment.continues {
-        fragment.parse_object_data_with_validation(validate_semantics)?;
-        return Ok(Some(fragment));
+        return decode(fragment).map(Some);
       }
       let total_object_size = fragment.total_object_size.ok_or_else(|| {
         Error::invalid(
@@ -1259,14 +1268,19 @@ impl EmfPlusObjectAssembler {
         "EmfPlusObject continuation exceeds TotalObjectSize",
       ));
     }
+    // Some GDI+ recordings keep C set even on the last fragment.
+    // MS-EMFPLUS 2.3.5.1 also specifies TotalObjectSize as the boundary.
+    // Honor the size on playback while retaining the strict flag check.
     if fragment.continues {
-      if pending.object_data.len() == pending.total_object_size {
+      if pending.object_data.len() < pending.total_object_size {
+        return Ok(None);
+      }
+      if require_terminal_flag {
         return Err(Error::invalid(
           0,
           "EmfPlusObject continuation reaches TotalObjectSize before its final fragment",
         ));
       }
-      return Ok(None);
     }
     if pending.object_data.len() != pending.total_object_size {
       return Err(Error::invalid(
@@ -1283,8 +1297,7 @@ impl EmfPlusObjectAssembler {
       total_object_size: None,
       object_data: pending.object_data,
     };
-    complete.parse_object_data_with_validation(validate_semantics)?;
-    Ok(Some(complete))
+    decode(complete).map(Some)
   }
 
   pub fn finish(&self) -> Result<()> {
@@ -12470,6 +12483,20 @@ mod tests {
     assert_eq!(assembled.parse_object_data().unwrap(), complete_object_data);
     assembler.finish().unwrap();
 
+    let mut marked_final = fragments[2].clone();
+    marked_final.continues = true;
+    marked_final.total_object_size = Some(total_size);
+    let mut strict = EmfPlusObjectAssembler::default();
+    strict.push(fragments[0].clone()).unwrap();
+    strict.push(fragments[1].clone()).unwrap();
+    let mut playback = strict.clone();
+    assert!(strict.push(marked_final.clone()).is_err());
+    assert_eq!(
+      playback.push_for_playback(marked_final).unwrap().unwrap(),
+      (assembled.object_id, assembled.parse_object_data().unwrap())
+    );
+    playback.finish().unwrap();
+
     let mut incomplete_assembler = EmfPlusObjectAssembler::default();
     incomplete_assembler.push(fragments[0].clone()).unwrap();
     assert!(incomplete_assembler.finish().is_err());
@@ -16088,12 +16115,9 @@ mod tests {
       EmfPlusObjectData::Pen(_)
     ));
     let mut assembler = EmfPlusObjectAssembler::default();
-    let complete = assembler.push_relaxed(object).unwrap().unwrap();
-    assert_eq!(complete.object_id, 0);
-    assert!(matches!(
-      complete.parse_object_data_relaxed().unwrap(),
-      EmfPlusObjectData::Pen(_)
-    ));
+    let (index, complete) = assembler.push_for_playback(object).unwrap().unwrap();
+    assert_eq!(index, 0);
+    assert!(matches!(complete, EmfPlusObjectData::Pen(_)));
   }
 
   #[test]

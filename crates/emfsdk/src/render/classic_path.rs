@@ -76,6 +76,65 @@ impl PathBracket {
     !matches!(self, Self::Empty)
   }
 
+  // A clip implicitly closes every figure. Accept only walks along the
+  // four edges of a single rectangle. Counting signed crossings of the
+  // right edge also handles coincident figures under either fill rule.
+  pub(super) fn take_rect_clip(&mut self, alternate: bool) -> Option<[f32; 4]> {
+    use tiny_skia_path::PathSegment;
+    let Self::Selected(path) = std::mem::take(self) else {
+      return None;
+    };
+    let Some(path) = path else {
+      return Some([0.0; 4]);
+    };
+    let b = path.bounds();
+    let mut winding = 0i64;
+    let mut start = None;
+    let mut last = None;
+    let mut edge = |from: Point, to: Point| {
+      if from.x == to.x {
+        if from.x == b.right() {
+          winding += i64::from(to.y > from.y) - i64::from(to.y < from.y);
+        }
+      } else if from.y != to.y {
+        return None;
+      }
+      Some(())
+    };
+    for segment in path.segments() {
+      let point = match segment {
+        PathSegment::MoveTo(p) => {
+          if let Some(previous) = last {
+            edge(previous, start?)?;
+          }
+          start = Some(p);
+          p
+        }
+        PathSegment::LineTo(p) => {
+          edge(last?, p)?;
+          p
+        }
+        PathSegment::Close => {
+          edge(last?, start?)?;
+          start?
+        }
+        _ => return None,
+      };
+      if (point.x != b.left() && point.x != b.right())
+        || (point.y != b.top() && point.y != b.bottom())
+      {
+        return None;
+      }
+      last = Some(point);
+    }
+    edge(last?, start?)?;
+    if winding == 0 || (alternate && winding % 2 == 0) {
+      Some([0.0; 4])
+    } else {
+      Some([b.left(), b.top(), b.right(), b.bottom()])
+    }
+  }
+
   pub(super) fn record(
     &mut self,
     record: &Record<'_>,

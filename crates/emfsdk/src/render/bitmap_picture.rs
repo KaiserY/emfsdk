@@ -105,26 +105,40 @@ pub fn extract_powerpoint_emf_bitmap_picture(
   }
   let (png, source_size) =
     classic_emf_full_source_bitmap(&value, None, ClassicEmfBitmapSource::Covering)?;
-  // When the source rectangle runs past a bottom-up DIB, PowerPoint
-  // preserves the requested stretch and the destination's lower-left edge.
-  let width = dest_width * (source_size[0] as f32 / value.source.width as f32);
-  let height = dest_height * (source_size[1] as f32 / value.source.height as f32);
-  Some(MetafileBitmapPicture {
+  let mut picture = MetafileBitmapPicture {
     bitmap: MetafileBitmapLayer {
       data: png,
       content_type: "image/png",
       x: (viewport.x as f32 + (value.dest.x as f32 - window.x as f32) * sx - origin_x) / frame_w,
-      y: (viewport.y as f32 + (value.dest.y as f32 - window.y as f32) * sy - origin_y
-        + (dest_height - height))
-        / frame_h,
-      width: width / frame_w,
-      height: height / frame_h,
+      y: (viewport.y as f32 + (value.dest.y as f32 - window.y as f32) * sy - origin_y) / frame_h,
+      width: dest_width / frame_w,
+      height: dest_height / frame_h,
       flip_horizontal: false,
       flip_vertical: false,
     },
     source_size,
     half_pixel_offset: false,
-  })
+  };
+  picture.clip_to_dib(&value);
+  Some(picture)
+}
+
+impl MetafileBitmapPicture {
+  /// A source extending past a bottom-up DIB preserves its stretch and
+  /// lower-left corner. Project only the available samples onto the page.
+  pub(super) fn clip_to_dib(&mut self, record: &EmrStretchDiBits) {
+    let bitmap = &mut self.bitmap;
+    let width = bitmap.width * (self.source_size[0] as f32 / record.source.width as f32);
+    let height = bitmap.height * (self.source_size[1] as f32 / record.source.height as f32);
+    if bitmap.flip_horizontal {
+      bitmap.x += bitmap.width - width;
+    }
+    if !bitmap.flip_vertical {
+      bitmap.y += bitmap.height - height;
+    }
+    bitmap.width = width;
+    bitmap.height = height;
+  }
 }
 
 pub(super) enum ClassicEmfBitmapSource {
@@ -188,6 +202,129 @@ fn classic_emf_full_source_pixels(
   Some((pixels, source_size))
 }
 
+/// Word can wrap each half of a transparent bitmap in its own classic
+/// EMF. A full-frame DIB still applies its ROP to the parent surface.
+pub(super) fn embedded_emf_raster_op(
+  data: &[u8],
+) -> Option<(
+  super::RasterPixels,
+  crate::wmf::WmfTernaryRasterOperationCode,
+)> {
+  use crate::wmf::WmfTernaryRasterOperationCode as Rop;
+  let file = EmfMetafileRef::from_bytes(data).ok()?;
+  let mut records = file.records();
+  let EmfRecordData::Header(header) = records.next()?.parse_data().ok()? else {
+    return None;
+  };
+  let mut image = None;
+  for record in records {
+    match record.parse_data().ok()? {
+      EmfRecordData::SetBkMode(_)
+      | EmfRecordData::SetBkColor(_)
+      | EmfRecordData::SetTextColor(_) => {}
+      EmfRecordData::StretchDiBits(value) if image.is_none() => {
+        let rop = value.raster_operation_code();
+        let b = header.bounds;
+        if !matches!(rop, Rop::SRCPAINT | Rop::SRCAND | Rop::SRCINVERT)
+          || b.left != value.dest.x
+          || b.top != value.dest.y
+          || b.right.checked_sub(b.left)?.checked_add(1)? != value.dest_size.cx
+          || b.bottom.checked_sub(b.top)?.checked_add(1)? != value.dest_size.cy
+        {
+          return None;
+        }
+        let (pixels, _) =
+          classic_emf_full_source_pixels(&value, None, ClassicEmfBitmapSource::Exact)?;
+        image = Some((pixels, rop));
+      }
+      EmfRecordData::Eof(_) => return image,
+      _ => return None,
+    }
+  }
+  None
+}
+
+/// Extract the ink of one classic StretchDIBits layer nested in a Word
+/// printer EMF+. Fixed output prints SRCPAINT as white coverage and SRCAND
+/// as black coverage. A source pixel that leaves the destination unchanged
+/// is transparent. The ordinary GDI renderer retains the full bitwise ROP.
+///
+/// The source is a full EMF in device coordinates, including the origin of
+/// its inclusive bounds. A crop, XOR operation or mixed drawing needs replay.
+pub fn extract_word_emf_rop_mask(data: &[u8], source: RectF) -> Option<Vec<u8>> {
+  use crate::wmf::WmfTernaryRasterOperationCode as Rop;
+  let file = EmfMetafileRef::from_bytes(data).ok()?;
+  let EmfRecordData::Header(header) = file.records().next()?.parse_data().ok()? else {
+    return None;
+  };
+  let b = header.bounds;
+  if source.x.round() != b.left as f32
+    || source.y.round() != b.top as f32
+    || (source.x + source.width).round() != b.right.checked_add(1)? as f32
+    || (source.y + source.height).round() != b.bottom.checked_add(1)? as f32
+  {
+    return None;
+  }
+  let (pixels, op) = embedded_emf_raster_op(data)?;
+  let (ink, transparent) = match op {
+    Rop::SRCPAINT if super::is_binary_monochrome_raster(&pixels) => (255, 0),
+    Rop::SRCAND => (0, 255),
+    _ => return None,
+  };
+  let mut rgba = Vec::with_capacity((pixels.rgb.len() / 3).checked_mul(4)?);
+  for &rgb in pixels.rgb.as_chunks::<3>().0 {
+    let alpha = if rgb == [transparent; 3] { 0 } else { 255 };
+    rgba.extend_from_slice(&[ink, ink, ink, alpha]);
+  }
+  super::rgba_to_png(
+    &rgba,
+    pixels.width.try_into().ok()?,
+    pixels.height.try_into().ok()?,
+  )
+  .ok()
+}
+
+/// A printer GetDC can contain the two halves of one transparent image.
+/// (dst | mask) & source preserves dst at black mask pixels only if the
+/// corresponding source is white. Keep the mask on the original DIB grid.
+pub(super) fn word_masked_stretch_dib(
+  mask: &EmrStretchDiBits,
+  color: &EmrStretchDiBits,
+  max_pixels: Option<u32>,
+) -> Option<(Vec<u8>, [u32; 2])> {
+  use crate::wmf::WmfTernaryRasterOperationCode as Rop;
+  if mask.raster_operation_code() != Rop::SRCPAINT
+    || color.raster_operation_code() != Rop::SRCAND
+    || mask.dest != color.dest
+    || mask.dest_size != color.dest_size
+    || mask.source != color.source
+    || mask.bitmap.dib_info().ok()?.header.bit_count() != 1
+  {
+    return None;
+  }
+  let decode =
+    |value| classic_emf_full_source_pixels(value, max_pixels, ClassicEmfBitmapSource::Exact);
+  let (mask, size) = decode(mask)?;
+  let (source, _) = decode(color)?;
+  if !super::is_binary_monochrome_raster(&mask)
+    || mask
+      .rgb
+      .as_chunks::<3>()
+      .0
+      .iter()
+      .zip(source.rgb.as_chunks::<3>().0)
+      .any(|(m, &rgb)| m[0] == 0 && rgb != [255; 3])
+  {
+    return None;
+  }
+  let pair = super::MaskedBitmapPair {
+    source,
+    mask,
+    alpha_is_mask_value: true,
+  };
+  Some((pair.to_png()?, size))
+}
+
 /// Lift the recorded color and mask of a matching SRCAND/SRCPAINT pair.
 pub(super) fn classic_emf_masked_bitmap(
   mask: &EmrBitBlt,
@@ -248,26 +385,64 @@ pub(super) fn classic_emf_masked_bitmap(
 }
 
 #[cfg(test)]
+#[cfg(test)]
+fn test_dib_pair(depth: u16, palette: &[u8], bits: &[u8]) -> crate::emf::EmrBitmapBuffer {
+  let mut info = vec![0; 40];
+  info[0..4].copy_from_slice(&40u32.to_le_bytes());
+  info[4..8].copy_from_slice(&2i32.to_le_bytes());
+  info[8..12].copy_from_slice(&1i32.to_le_bytes());
+  info[12..14].copy_from_slice(&1u16.to_le_bytes());
+  info[14..16].copy_from_slice(&depth.to_le_bytes());
+  info.extend_from_slice(palette);
+  crate::emf::EmrBitmapBuffer {
+    undefined_space_before_bitmap_info: Vec::new(),
+    bitmap_info: info,
+    undefined_space_before_bitmap_bits: Vec::new(),
+    bitmap_bits: bits.to_vec(),
+  }
+}
+
+#[test]
+fn word_stretch_dib_mask_requires_an_unchanged_destination() {
+  let mask = EmrStretchDiBits {
+    bounds: Default::default(),
+    dest: PointL::default(),
+    dest_size: crate::types::SizeL { cx: 17, cy: 5 },
+    source: crate::emf::BitmapSourceBounds {
+      x: 0,
+      y: 0,
+      width: 2,
+      height: 1,
+    },
+    raster_operation: 0x00ee_0086,
+    color_usage: 0,
+    bitmap: test_dib_pair(1, &[0, 0, 0, 0, 255, 255, 255, 0], &[0x80, 0, 0, 0]),
+    padding: Vec::new(),
+  };
+  let mut source = EmrStretchDiBits {
+    raster_operation: 0x0088_00c6,
+    bitmap: test_dib_pair(24, &[], &[3, 2, 1, 255, 255, 255, 0, 0]),
+    ..mask.clone()
+  };
+  let (png, size) = word_masked_stretch_dib(&mask, &source, None).unwrap();
+  assert_eq!(size, [2, 1]);
+  assert_eq!(
+    image::load_from_memory(&png).unwrap().to_rgba8().as_raw(),
+    &[1, 2, 3, 255, 255, 255, 255, 0]
+  );
+  assert!(word_masked_stretch_dib(&mask, &source, Some(1)).is_none());
+  source.dest.x = 1;
+  assert!(word_masked_stretch_dib(&mask, &source, None).is_none());
+  source.dest.x = 0;
+  source.bitmap.bitmap_bits[3] = 127;
+  assert!(word_masked_stretch_dib(&mask, &source, None).is_none());
+}
+
 #[test]
 fn classic_emf_masked_bitmap_requires_its_colored_destination() {
-  use crate::emf::{BitmapSourceBounds, EmrBitmapBuffer};
+  use crate::emf::BitmapSourceBounds;
   use crate::types::{ColorRef, RectL, SizeL};
 
-  let dib = |depth: u16, palette: &[u8], bits: &[u8]| {
-    let mut info = vec![0; 40];
-    info[0..4].copy_from_slice(&40u32.to_le_bytes());
-    info[4..8].copy_from_slice(&2i32.to_le_bytes());
-    info[8..12].copy_from_slice(&1i32.to_le_bytes());
-    info[12..14].copy_from_slice(&1u16.to_le_bytes());
-    info[14..16].copy_from_slice(&depth.to_le_bytes());
-    info.extend_from_slice(palette);
-    EmrBitmapBuffer {
-      undefined_space_before_bitmap_info: Vec::new(),
-      bitmap_info: info,
-      undefined_space_before_bitmap_bits: Vec::new(),
-      bitmap_bits: bits.to_vec(),
-    }
-  };
   let mask = EmrBitBlt {
     bounds: RectL::default(),
     dest: PointL::default(),
@@ -281,7 +456,11 @@ fn classic_emf_masked_bitmap_requires_its_colored_destination() {
     },
     background_color_source: ColorRef::default(),
     color_usage: 0,
-    bitmap: Some(dib(1, &[0, 0, 0, 0, 200, 220, 240, 0], &[0x40, 0, 0, 0])),
+    bitmap: Some(test_dib_pair(
+      1,
+      &[0, 0, 0, 0, 200, 220, 240, 0],
+      &[0x40, 0, 0, 0],
+    )),
     padding: Vec::new(),
   };
   let color = EmrStretchDiBits {
@@ -296,7 +475,7 @@ fn classic_emf_masked_bitmap_requires_its_colored_destination() {
     color_usage: 0,
     raster_operation: 0x00ee_0086,
     dest_size: mask.dest_size,
-    bitmap: dib(24, &[], &[3, 2, 1, 0, 0, 0, 0, 0]),
+    bitmap: test_dib_pair(24, &[], &[3, 2, 1, 0, 0, 0, 0, 0]),
     padding: Vec::new(),
   };
   assert!(classic_emf_masked_bitmap(&mask, &color, None, None).is_none());
@@ -313,6 +492,7 @@ fn classic_emf_masked_bitmap_requires_its_colored_destination() {
 pub(super) fn classic_emf_alpha_bitmap(
   value: &EmrAlphaBlend,
   max_pixels: Option<u32>,
+  bottom_up: bool,
 ) -> Option<(Vec<u8>, [u32; 2])> {
   if value.blend_function.blend_operation_kind() != Some(EmrBlendOperation::SourceOver)
     || value.dest_size.cx <= 0
@@ -327,21 +507,30 @@ pub(super) fn classic_emf_alpha_bitmap(
   let height = u32::try_from(source.pixels.height).ok()?;
   let constant = u32::from(value.blend_function.source_constant_alpha);
   let mut rgba = Vec::with_capacity(source.pixels.width * source.pixels.height * 4);
-  for (index, rgb) in source.pixels.rgb.as_chunks::<3>().0.iter().enumerate() {
-    // MS-EMF's source-alpha DIB channels are already premultiplied. PNG
-    // stores straight RGB. Carry SourceConstantAlpha only in its alpha plane.
-    let alpha = source
-      .source_alpha
-      .as_ref()
-      .map_or(255, |plane| plane[index]);
-    let alpha = u32::from(alpha);
-    rgba.extend(rgb.iter().map(|&channel| {
-      (u32::from(channel) * 255 + alpha / 2)
-        .checked_div(alpha)
-        .unwrap_or(0)
-        .min(255) as u8
-    }));
-    rgba.push(((alpha * constant + 127) / 255) as u8);
+  let rgb = source.pixels.rgb.as_chunks::<3>().0;
+  for y in 0..source.pixels.height {
+    let y = if bottom_up {
+      source.pixels.height - 1 - y
+    } else {
+      y
+    };
+    let start = y * source.pixels.width;
+    for (x, rgb) in rgb[start..start + source.pixels.width].iter().enumerate() {
+      // MS-EMF's source-alpha DIB channels are already premultiplied. PNG
+      // stores straight RGB. Carry SourceConstantAlpha only in its alpha plane.
+      let alpha = source
+        .source_alpha
+        .as_ref()
+        .map_or(255, |plane| plane[start + x]);
+      let alpha = u32::from(alpha);
+      rgba.extend(rgb.iter().map(|&channel| {
+        (u32::from(channel) * 255 + alpha / 2)
+          .checked_div(alpha)
+          .unwrap_or(0)
+          .min(255) as u8
+      }));
+      rgba.push(((alpha * constant + 127) / 255) as u8);
+    }
   }
   let png = super::raster_pixels_to_png(&rgba, width, height, image::ColorType::Rgba8).ok()?;
   Some((png, [width, height]))
@@ -399,8 +588,8 @@ pub fn extract_metafile_bitmap_picture_with_options(
             EmfPlusRecordData::Eof => eof = true,
             EmfPlusRecordData::GetDc => get_dc = true,
             EmfPlusRecordData::Object(fragment) => {
-              if let Some(object) = assembler.push_relaxed(fragment).ok()? {
-                objects.insert(object.object_id, object.parse_object_data_relaxed().ok()?);
+              if let Some((id, object)) = assembler.push_for_playback(fragment).ok()? {
+                objects.insert(id, object);
               }
             }
             EmfPlusRecordData::SetPageTransform(value) => {
@@ -511,13 +700,17 @@ pub(super) fn emf_plus_bitmap_picture(
     image::ImageReader::with_format(Cursor::new(&bitmap.compressed_image_data), format)
       .into_dimensions()
       .ok()?;
+  // Half pixel sampling shifts the source sample centers by half a pixel.
+  // A source window starting at -0.5 already covers the entire shifted plane.
+  let centered = half_pixel_offset && value.src_rect.x == -0.5 && value.src_rect.y == -0.5;
+  let source_origin = if centered { -0.5 } else { 0.0 };
   if source_width == 0
     || source_height == 0
     || max_pixels.is_some_and(|limit| source_width.saturating_mul(source_height) > limit)
     || value.src_rect
       != (RectF {
-        x: 0.0,
-        y: 0.0,
+        x: source_origin,
+        y: source_origin,
         width: source_width as f32,
         height: source_height as f32,
       })
@@ -526,7 +719,7 @@ pub(super) fn emf_plus_bitmap_picture(
   }
   Some(MetafileBitmapPicture {
     source_size: [source_width, source_height],
-    half_pixel_offset,
+    half_pixel_offset: half_pixel_offset && !centered,
     bitmap: MetafileBitmapLayer {
       data: bitmap.compressed_image_data,
       content_type,

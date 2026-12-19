@@ -41,6 +41,7 @@ pub(super) fn draw(value: &EmfPlusDrawDriverStringData, state: &mut EmfVectorSta
     return;
   }
   let lookup = WmfTextFont {
+    disable_font_association: false,
     family: font.family_name.as_str().ok().map(|s| s.into_owned()),
     weight: if flags.contains(EmfPlusFontStyleFlags::BOLD) {
       700

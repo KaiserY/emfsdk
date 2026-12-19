@@ -3,8 +3,8 @@
 //! OpenType glyf requires children to be hinted before their transform/placement,
 //! then executes the parent program over the assembled points. The preparation
 //! below follows skrifa's glyf::Scaler::load_composite (MIT, bundled LICENSE-MIT).
-//! Inherited metrics, point anchors and offset rounding keep their existing
-//! fallback until their GDI contracts have independent native controls.
+//! The width-only path handles inherited metrics separately. Assembling a
+//! child outline with inherited phantoms or rounded offsets still falls back.
 use super::{GdiHinting, HintedGlyph, Outlines, hint};
 use skrifa::{
   GlyphId, MetadataProvider,

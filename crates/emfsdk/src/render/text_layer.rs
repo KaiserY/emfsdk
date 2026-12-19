@@ -167,14 +167,37 @@ pub(super) fn powerpoint_text_clips(data: &[u8], logical_font_metrics: bool) -> 
   .then_some(clips)
 }
 
-pub(super) fn can_lift_powerpoint_plus_text(data: &[u8], logical_font_metrics: bool) -> bool {
-  analyze(data, None, logical_font_metrics, TextOrder::Plus).unwrap_or(false)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum EmfPlusPlayback {
+  GetDc,
+  RetainDc,
+  DualFallback,
+}
+
+pub(super) fn can_lift_emf_plus_text(
+  data: &[u8],
+  logical_font_metrics: bool,
+  playback: EmfPlusPlayback,
+) -> bool {
+  analyze(data, None, logical_font_metrics, TextOrder::Plus(playback)).unwrap_or(false)
 }
 
 enum TextOrder<'a> {
   Independent,
   Classic(&'a mut Vec<usize>),
-  Plus,
+  Plus(EmfPlusPlayback),
+}
+
+fn identity(transform: crate::XForm) -> bool {
+  transform
+    == crate::XForm {
+      m11: 1.0,
+      m12: 0.,
+      m21: 0.,
+      m22: 1.,
+      dx: 0.,
+      dy: 0.,
+    }
 }
 
 fn analyze(
@@ -184,7 +207,9 @@ fn analyze(
   order: TextOrder<'_>,
 ) -> Option<bool> {
   let ordered = !matches!(order, TextOrder::Independent);
-  let plus = matches!(order, TextOrder::Plus);
+  let plus = matches!(order, TextOrder::Plus(_));
+  let dual = matches!(order, TextOrder::Plus(EmfPlusPlayback::DualFallback));
+  let retain_dc = dual || matches!(order, TextOrder::Plus(EmfPlusPlayback::RetainDc));
   let mut powerpoint_clips = match order {
     TextOrder::Classic(clips) => Some(clips),
     _ => None,
@@ -198,14 +223,30 @@ fn analyze(
   let mut graphics: Vec<(Bounds, Option<ColorRef>)> = Vec::new();
   let mut emf_plus = false;
   let mut get_dc = false;
+  let mut started_dc = false;
   for (index, record) in metafile.records().enumerate() {
     if super::is_empty_emf_spool_comment(record) {
       continue;
     }
     let parsed = record.parse_data().ok()?;
     if let EmfRecordData::Comment(EmrComment::EmfPlus { records, .. }) = &parsed {
-      // MS-EMFPLUS 1.3 and 2.3.3.2: only GetDC's classical interval is
-      // consumed by EMF+ playback. Never lift the independent Dual fallback.
+      // MS-EMFPLUS §1.3. A Dual recording also supplies a complete GDI
+      // presentation. When selected, ignore every EMF+ comment, including
+      // GetDC, and preserve a single continuous classical device context.
+      if dual {
+        if !emf_plus {
+          let header = records.first()?;
+          if !header.flags().header_dual()
+            || !matches!(header.parse_data().ok()?, EmfPlusRecordData::Header(_))
+          {
+            return Some(false);
+          }
+          emf_plus = true;
+        }
+        continue;
+      }
+      // MS-EMFPLUS 1.3 and 2.3.3.2: EMF+ playback consumes only GetDC's
+      // classical interval. Never mix the two presentations.
       if let Some(clips) = &mut powerpoint_clips {
         clips.truncate(committed_clips);
       }
@@ -215,11 +256,14 @@ fn analyze(
           EmfPlusRecordType::Header => emf_plus = true,
           EmfPlusRecordType::GetDc => {
             get_dc = true;
-            dc = Dc::default();
-            saved.clear();
-            if plus {
-              objects.clear();
+            if !retain_dc || !started_dc {
+              dc = Dc::default();
+              saved.clear();
+              if plus {
+                objects.clear();
+              }
             }
+            started_dc = true;
           }
           // The ordered EMF+ replay validates graphics separately. The
           // classical text collector only needs the GetDC transitions.
@@ -259,7 +303,11 @@ fn analyze(
       }
       continue;
     }
-    if emf_plus && !get_dc {
+    if dual && !emf_plus && !matches!(parsed, EmfRecordData::Header(_)) {
+      // The EMF+ header must precede the first classic paint.
+      return Some(false);
+    }
+    if emf_plus && !dual && !get_dc {
       if matches!(parsed, EmfRecordData::Header(_) | EmfRecordData::Eof(_)) {
         continue;
       }
@@ -278,11 +326,12 @@ fn analyze(
     let mut painted = Vec::new();
     match parsed {
       EmfRecordData::Header(_) | EmfRecordData::Eof(_) => {}
-      // The embedded original WMF accompanies the EMF for down-level readers.
-      // Its records are not part of the classic EMF playback stream.
+      // The original WMF and alternate representations in MultiFormats
+      // do not paint over the classic GDI records during ordered replay.
       EmfRecordData::Comment(EmrComment::Public {
         comment:
           EmrPublicComment::WindowsMetafile(_)
+          | EmrPublicComment::MultiFormats(_)
           | EmrPublicComment::BeginGroup(_)
           | EmrPublicComment::EndGroup,
         ..
@@ -306,13 +355,14 @@ fn analyze(
       }
       EmfRecordData::SetRop2(value) if value.rop2_mode == 13 => {}
       EmfRecordData::SetArcDirection(_) | EmfRecordData::SetStretchBltMode(_) if ordered => {}
-      EmfRecordData::SetMetaRgn if plus && dc.clip.is_none() => {}
-      EmfRecordData::SetLayout(value) if plus && value.layout_mode == 0 => {}
-      EmfRecordData::SetBrushOrgEx(_)
-      | EmfRecordData::SetMiterLimit(_)
-      | EmfRecordData::SetWorldTransform(_)
-      | EmfRecordData::ModifyWorldTransform(_)
-        if plus => {}
+      EmfRecordData::SetIcmMode(value)
+        if retain_dc && value.icm_mode_kind() == Some(crate::emf::EmrIcmMode::Off) => {}
+      EmfRecordData::SetMetaRgn if ordered && dc.clip.is_none() => {}
+      EmfRecordData::SetLayout(value) if ordered && value.layout_mode == 0 => {}
+      EmfRecordData::SetBrushOrgEx(_) | EmfRecordData::SetMiterLimit(_) if ordered => {}
+      EmfRecordData::SetWorldTransform(_) | EmfRecordData::ModifyWorldTransform(_) if plus => {}
+      EmfRecordData::SetWorldTransform(value) if ordered && identity(value.transform) => {}
+      EmfRecordData::ModifyWorldTransform(value) if ordered && identity(value.transform) => {}
       EmfRecordData::SetPolyFillMode(_)
       | EmfRecordData::SelectPalette(_)
       | EmfRecordData::RealizePalette => {}
@@ -341,11 +391,9 @@ fn analyze(
       EmfRecordData::ExtSelectClipRgn(value) => {
         let region = super::emf_mapping::copied_rectangle(&value)?;
         if let Some(clips) = &powerpoint_clips {
-          // PowerPoint applies the preceding intersections when GDI explicitly
-          // clears the selected region. A bare RestoreDC discards that range.
-          if region.is_some() {
-            return Some(false);
-          }
+          // The ordered interpreter applies RGN_COPY in device coordinates.
+          // Copying either a rectangle or the default clip commits the prior
+          // intersections. A bare RestoreDC discards that range.
           committed_clips = clips.len();
         }
         dc.clip = region.map(|rect| super::emf_mapping::device_edges(rect, [0.0; 2], [1.0; 2]));
@@ -409,6 +457,10 @@ fn analyze(
           color: value.color,
         });
         objects.insert(value.object_index, Object::Pen(pen));
+      }
+      EmfRecordData::ExtCreatePen(value) if powerpoint_clips.is_some() => {
+        // Ordered playback validates the actual stroke when the pen paints.
+        objects.insert(value.object_index, Object::Pen(None));
       }
       EmfRecordData::ExtCreatePen(value) => {
         let pen = if value.pen_line_style_kind()? == EmrPenLineStyle::Null {
@@ -477,9 +529,26 @@ fn analyze(
       EmfRecordData::MoveToEx(value) => dc.current = value.point,
       // The ordered vector interpreter validates each of these paints.
       // Their ink cannot cross a text record when playback order is retained.
+      EmfRecordData::BeginPath
+      | EmfRecordData::EndPath
+      | EmfRecordData::AbortPath
+      | EmfRecordData::CloseFigure
+      | EmfRecordData::SelectClipPath(_)
+      | EmfRecordData::FillPath(_)
+      | EmfRecordData::StrokePath(_)
+      | EmfRecordData::PolylineTo(_)
+      | EmfRecordData::PolylineTo16(_)
+      | EmfRecordData::PolyBezierTo(_)
+      | EmfRecordData::PolyBezierTo16(_)
+        if powerpoint_clips.is_some() =>
+      {
+        continue;
+      }
       EmfRecordData::LineTo(_)
+      | EmfRecordData::SetPixelV(_)
       | EmfRecordData::Rectangle(_)
       | EmfRecordData::Arc(_)
+      | EmfRecordData::Pie(_)
       | EmfRecordData::Ellipse(_)
       | EmfRecordData::Polygon16(_)
       | EmfRecordData::Polyline(_)
@@ -565,34 +634,78 @@ fn analyze(
         painted.push((bounds, Some(color)));
       }
       EmfRecordData::ExtTextOutW(value) => {
+        let mut options = value.text.options;
+        // ETO_OPAQUE fills the supplied output rectangle. Some writers set
+        // the flag even for an empty rectangle in a transparent DC.
+        if !dc.opaque
+          && value
+            .text
+            .rectangle
+            .is_some_and(|r| r.left == r.right || r.top == r.bottom)
+        {
+          options.remove(ExtTextOutOptions::OPAQUE);
+        }
         // With no string or output flags, ExtTextOut paints no ink or background.
-        if ordered && value.text.options.is_empty() && value.text.text.as_str().ok()?.is_empty() {
+        let text = value.text.text.as_str().ok()?;
+        // MS-EMF 2.1.11. Digit substitution flags have no effect on
+        // runs without numbers. Word sets ETO_NUMERICSLATIN on Symbol
+        // bullets in otherwise ordinary clipped text.
+        if options.intersects(ExtTextOutOptions::NUMERICS_LATIN | ExtTextOutOptions::NUMERICS_LOCAL)
+          && !text.chars().any(char::is_numeric)
+        {
+          options.remove(ExtTextOutOptions::NUMERICS_LATIN | ExtTextOutOptions::NUMERICS_LOCAL);
+        }
+        // Ordered replay and text extraction both omit whitespace-only
+        // runs. A transparent tab can have inverted ink bounds. Keep the
+        // checks below for opaque backgrounds and glyph-index output.
+        if (ordered && options.is_empty() && text.is_empty())
+          || (ordered
+            && !dc.opaque
+            && (options - ExtTextOutOptions::CLIPPED).is_empty()
+            && text.trim().is_empty())
+        {
           continue;
         }
         if (ordered && dc.opaque)
           || !dc.font_selected
           || (dc.font_compatible_only && value.graphics_mode != 1)
-          || !(value.text.options - ExtTextOutOptions::CLIPPED).is_empty()
+          || !(options - ExtTextOutOptions::CLIPPED).is_empty()
           || !value.text.dx_buffer_present
           || value.text.dx.iter().any(|advance| (*advance as i32) < 0)
         {
           return Some(false);
         }
-        let bounds = edges(value.bounds);
+        let mut bounds = edges(value.bounds);
         if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] {
           return Some(false);
         }
-        // ETO_CLIPPED is harmless only when its exclusive rectangle fully
-        // contains the recorded ink. Partial per-record clips are not yet
-        // carried by the semantic extractor; keep those on raster replay.
+        // Ordered EMF+ replay carries the per-record clip on its text item.
+        // The other paths require the rectangle to contain the recorded ink.
         if value.text.options.contains(ExtTextOutOptions::CLIPPED) {
           let rect = value.text.rectangle?;
-          if plus || !contains(dc.rectangle(rect), bounds) {
+          if !plus && !contains(dc.rectangle(rect), bounds) {
             return Some(false);
           }
         }
-        if !ordered && dc.clip.is_some_and(|clip| !intersects(clip, bounds)) {
-          return Some(false);
+        if !ordered
+          && let Some(clip) = dc.clip
+          && !intersects(clip, bounds)
+        {
+          // Some producers copy the logical baseline into rclBounds instead
+          // of reporting device ink. If the mapped origin is visible, bound
+          // all possible ink by the DC clip for subsequent overlap checks.
+          let origin = value.text.reference;
+          let [x, y] = dc.point(origin);
+          if dc.opaque
+            || !options.is_empty()
+            || origin.x != value.bounds.left
+            || origin.y != value.bounds.top
+            || !(clip[0]..clip[2]).contains(&x)
+            || !(clip[1]..clip[3]).contains(&y)
+          {
+            return Some(false);
+          }
+          bounds = clip;
         }
         if dc.opaque
           && (text_bounds

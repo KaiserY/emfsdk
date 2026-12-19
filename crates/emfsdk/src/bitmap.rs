@@ -490,7 +490,15 @@ pub enum DibColorTable {
 }
 
 impl DibColorTable {
+  fn validate(&self) -> Result<()> {
+    if let Self::RgbQuads { entries, .. } = self {
+      entries.iter().try_for_each(validate_rgb_quad)?;
+    }
+    Ok(())
+  }
+
   pub fn to_bytes(&self) -> Result<Vec<u8>> {
+    self.validate()?;
     let capacity = match self {
       Self::RgbQuads {
         entries,
@@ -516,7 +524,6 @@ impl DibColorTable {
         trailing_data,
       } => {
         for entry in entries {
-          validate_rgb_quad(entry)?;
           entry.write_to(&mut writer)?;
         }
         writer.write_all(trailing_data)?;
@@ -594,6 +601,14 @@ impl DibBitmapInfo {
   }
 
   pub fn parse_color_table(&self, color_usage: DibColorUsage) -> Result<DibColorTable> {
+    let table = self.decode_color_table(color_usage)?;
+    table.validate()?;
+    Ok(table)
+  }
+
+  // [MS-WMF] 2.2.2.20 requires a zero reserved byte. GDI playback uses
+  // only BGR, even for nonzero padding. Keep all size checks and raw bytes.
+  pub(crate) fn decode_color_table(&self, color_usage: DibColorUsage) -> Result<DibColorTable> {
     let entry_count = dib_color_table_entry_count(&self.header, color_usage)?;
     let color_table = dib_info_color_table_payload(self)?;
     match color_usage {
@@ -601,14 +616,12 @@ impl DibBitmapInfo {
         let (table, trailing_data) = split_color_table_bytes(color_table, entry_count, 4)?;
         let mut entries = Vec::with_capacity(entry_count);
         for chunk in table.as_chunks::<4>().0 {
-          let entry = RgbQuad {
+          entries.push(RgbQuad {
             blue: chunk[0],
             green: chunk[1],
             red: chunk[2],
             reserved: chunk[3],
-          };
-          validate_rgb_quad(&entry)?;
-          entries.push(entry);
+          });
         }
         Ok(DibColorTable::RgbQuads {
           entries,

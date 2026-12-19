@@ -46,6 +46,7 @@ impl WmfSystemFontProfile {
     // Windows GB2312 fixed-output mapper uses its SimSun outline substitute;
     // retain the System metrics rather than measuring that substitute's widths.
     WmfTextFont {
+      disable_font_association: false,
       width: 0,
       height: i32::from(self.playback_height_px),
       escapement: 0,

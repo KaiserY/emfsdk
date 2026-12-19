@@ -56,20 +56,20 @@ The public `render::GdiNaturalMetrics` adapter prepares and caches a separate
 asymmetric, natural-width interpreter instance for integer pixel heights.
 It reports whole-pixel horizontal advances without building a raster path.
 Empty and uninstructed simple glyphs retain their metric phantom points;
-instruction-free composites with one untransformed `USE_MY_METRICS` component
-inherit that component's hinted advance, including nested references. This does
-not change the existing raster target. Instructed composites with explicitly
+composites with one untransformed `USE_MY_METRICS` component
+inherit that component's hinted advance, even across nested references or a parent
+program that writes its own advance. Instructed composites with explicitly
 offset children, unit axis reflections and their own metric phantoms execute
 their parent program after their children. Native parent-program readbacks
 establish a 1/16-pixel left phantom origin; its original right phantom preserves
 the unrounded advance from that origin. Current horizontal phantoms then use
 the fine grid, while vertical phantoms use the physical grid. The final width
 rounds the bearing difference, rather than each final bearing independently.
-General component scaling/rotation, point anchors, rounded/scaled offsets,
-instructed inherited metrics, variations, CFF, font simulations and transformed
+General component scaling/rotation, assembling outlines with point anchors
+or rounded/scaled offsets, variations, CFF, font simulations and transformed
 measurement retain explicit fallback.
-Native DirectWrite controls cover 672 simple/empty advances and 112 inherited
-composite advances at eight sizes; 24 additional checks retain explicit fallback
+Native DirectWrite controls cover 672 simple/empty advances and 120 inherited
+composite advances and eight parent overrides at eight sizes. Another 16 checks retain explicit fallback
 for unsupported composites. Fixtures and generators are project-owned:
 `natural-advances` and `natural-composites` in `../testdata/`. A further 384
 `natural-composite-programs` checks cover reflected/translated, nested and

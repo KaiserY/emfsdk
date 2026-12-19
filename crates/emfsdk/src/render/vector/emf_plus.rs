@@ -1,4 +1,4 @@
-//! Ordered EMF+ paths and bitmap layers used by PowerPoint OLE previews.
+//! Ordered EMF+ paths and bitmap layers used by Office OLE previews.
 
 use std::collections::HashMap;
 
@@ -69,6 +69,18 @@ impl Replay {
     }
   }
 
+  // A GetDC interval may own every visible image in an EMF+ stream.
+  // Only confirmed, representable bitmap pairs enter from classic GDI.
+  pub(super) fn push_bitmap(
+    &mut self,
+    operations: &mut Vec<MetafileVectorDraw>,
+    picture: super::super::MetafileBitmapPicture,
+    clip: Option<[f32; 4]>,
+  ) {
+    operations.push(MetafileVectorDraw::Bitmap { picture, clip });
+    self.painted = true;
+  }
+
   pub(super) fn complete(&self) -> bool {
     (self.painted || self.embedded_wmf.is_some())
       && self.depth == 0
@@ -89,7 +101,7 @@ impl Replay {
         return None;
       }
       match data {
-        EmfPlusRecordData::Header(header) if header.video_display() || self.accept_embedded_wmf => {
+        EmfPlusRecordData::Header(_) => {
           self.depth += 1;
           control.header = true;
         }
@@ -130,12 +142,10 @@ impl Replay {
           self.saved.truncate(index);
         }
         EmfPlusRecordData::Object(fragment) => {
-          let object = self.assembler.push_relaxed(fragment).ok()?;
+          let object = self.assembler.push_for_playback(fragment).ok()?;
           self.pending_object = object.is_none();
-          if let Some(object) = object {
-            self
-              .objects
-              .insert(object.object_id, object.parse_object_data_relaxed().ok()?);
+          if let Some((id, object)) = object {
+            self.objects.insert(id, object);
           }
         }
         EmfPlusRecordData::ResetClip => self.graphics.clip = None,
@@ -256,10 +266,7 @@ impl Replay {
             self.options.max_pixels,
             |rect| self.image_rect(rect),
           )?;
-          operations.push(MetafileVectorDraw::Bitmap {
-            picture,
-            clip: self.graphics.clip,
-          });
+          self.push_bitmap(operations, picture, self.graphics.clip);
         }
         _ => return None,
       }
