@@ -1,4 +1,4 @@
-// Adapted from skrifa 0.46.2; see render/gdi_hinting/{LICENSE-MIT,README.md}.
+// Adapted from Fontations (Skrifa). See render/gdi_hinting/{LICENSE-MIT,README.md}.
 //! Managing outlines.
 //!
 //! Implements 87 instructions.
@@ -7,21 +7,13 @@
 
 use super::{
   super::{
+    PHANTOM_POINT_COUNT,
+    gdi::ShiftMode,
     graphics::CoordAxis,
-    program::Program,
     zone::{PointDisplacement, ZonePointer},
   },
   Engine, F26Dot6, HintErrorKind, OpResult, math,
 };
-
-// GDI recognizes delta helpers by these two function-entry signatures, not
-// by their function number or the presence of SHPIX anywhere in the body.
-// Guarded, prefixed and ordinary movement helpers retain their X shifts.
-// Native controls cover both signatures, wrappers, no-op prefixes and
-// execution before/after IUP in compatible and natural-width modes.
-// See https://learn.microsoft.com/en-us/typography/cleartype/truetypecleartype
-const RANGE_DELTA_SIGNATURE: &[u8] = &[0x4b, 0x53, 0x23, 0x4b, 0x51, 0x5a, 0x58, 0x38];
-const SIZE_DELTA_SIGNATURE: &[u8] = &[0x4b, 0x54, 0x58, 0x38];
 
 impl Engine<'_> {
   /// Flip point.
@@ -199,15 +191,10 @@ impl Engine<'_> {
     let point_disp = gs.point_displacement(opcode)?;
     let end = if gs.zp2.is_twilight() {
       gs.zp2().points.len()
-    } else if !gs.zp2().contours.is_empty() {
-      *gs
-        .zp2()
-        .contours
-        .last()
-        .ok_or(HintErrorKind::InvalidContourIndex(0))? as usize
-        + 1
     } else {
-      0
+      // SHZ skips the trailing phantom points even when the
+      // contour endpoints are missing or inconsistent.
+      gs.zp2().points.len().saturating_sub(PHANTOM_POINT_COUNT)
     };
     for i in 0..end {
       if point_disp.zone != gs.zp2 || i != point_disp.point_ix {
@@ -235,26 +222,8 @@ impl Engine<'_> {
   /// See <https://learn.microsoft.com/en-us/typography/opentype/spec/tt_instructions#shift-point-by-a-pixel-amount>
   /// and <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L5366>
   pub(super) fn op_shpix(&mut self) -> OpResult {
-    let delta_function = self.program.call_stack.peek().and_then(|record| {
-      let definition = record.definition;
-      (definition.program() == Program::Font)
-        .then(|| self.program.bytecode[Program::Font as usize].get(definition.code_range()))
-        .flatten()
-        .map(|body| {
-          body.starts_with(RANGE_DELTA_SIGNATURE) || body.starts_with(SIZE_DELTA_SIGNATURE)
-        })
-    });
-    let preserve_inline_delta = self.graphics.target.gdi
-      && self.graphics.freedom_vector.x != 0
-      && delta_function == Some(false);
-    // Recognized horizontal delta helpers suppress their X move even when
-    // another instruction has touched the point in Y. That exception belongs
-    // to ordinary SHPIX, not to the helper classified as a delta function.
-    // Native X/Y-touched and pre/post-IUP controls establish this distinction.
-    let suppress_inline_delta = self.graphics.target.gdi
-      && self.graphics.freedom_axis == CoordAxis::X
-      && delta_function == Some(true);
     let gs = &mut self.graphics;
+    let mode = gs.shpix_mode(&self.program);
     let in_twilight = gs.zp0.is_twilight() || gs.zp1.is_twilight() || gs.zp2.is_twilight();
     let amount = self.value_stack.pop()?;
     let dx = F26Dot6::from_bits(math::mul14(amount, gs.freedom_vector.x));
@@ -264,10 +233,10 @@ impl Engine<'_> {
     let did_iup = gs.did_iup_x && gs.did_iup_y;
     for _ in 0..count {
       let p = self.value_stack.pop_usize()?;
-      if gs.backward_compatibility && suppress_inline_delta {
+      if mode == ShiftMode::Suppress {
         continue;
       }
-      if gs.backward_compatibility && !preserve_inline_delta {
+      if mode == ShiftMode::Filtered {
         if in_twilight
           || (!did_iup
             && ((gs.is_composite && gs.freedom_vector.y != 0)
@@ -309,13 +278,13 @@ impl Engine<'_> {
       return Ok(());
     }
     if gs.zp1.is_twilight() {
-      *gs.zp1_mut().point_mut(point_ix)? = gs.zp0().original(gs.rp0)?;
+      *gs.zp1_mut().original_mut(point_ix)? = gs.zp0().original(gs.rp0)?;
       gs.move_original(gs.zp1, point_ix, distance)?;
       *gs.zp1_mut().point_mut(point_ix)? = gs.zp1().original(point_ix)?;
     }
-    if gs.target.gdi && gs.backward_compatibility {
+    if gs.gdi_compatibility() {
       let original = gs.dual_project(gs.zp1().original(point_ix)?, gs.zp0().original(gs.rp0)?);
-      if original != F26Dot6::ZERO && (distance - original).abs() > gs.gdi_cutin() {
+      if original != F26Dot6::ZERO && distance.wrapping_sub(original).abs() > gs.gdi_cutin() {
         distance = original;
       }
     }
@@ -553,7 +522,7 @@ impl Engine<'_> {
     // single width test
     let cutin = gs.single_width_cutin;
     let value = gs.single_width;
-    let mut delta = cvt_distance.wrapping_sub(value).abs();
+    let delta = cvt_distance.wrapping_sub(value).abs();
     if delta < cutin {
       cvt_distance = if cvt_distance >= F26Dot6::ZERO {
         value
@@ -567,8 +536,8 @@ impl Engine<'_> {
         let d = cvt_distance.to_bits();
         let p2 = gs.zp0().original(gs.rp0)?;
         let p1 = gs.zp1_mut().original_mut(p)?;
-        p1.x = p2.x + F26Dot6::from_bits(math::mul(d, fv.x));
-        p1.y = p2.y + F26Dot6::from_bits(math::mul(d, fv.y));
+        p1.x = p2.x + F26Dot6::from_bits(math::mul14(d, fv.x));
+        p1.y = p2.y + F26Dot6::from_bits(math::mul14(d, fv.y));
         *p1
       };
       *gs.zp1_mut().point_mut(p)? = point;
@@ -579,21 +548,15 @@ impl Engine<'_> {
     if gs.auto_flip && (original_distance.to_bits() ^ cvt_distance.to_bits()) < 0 {
       cvt_distance = -cvt_distance;
     }
-    if gs.target.gdi
-      && gs.backward_compatibility
+    // GDI applies the same cut-in to unrounded MIRP in compatibility mode.
+    let round = (opcode & 4) != 0;
+    if (round || gs.gdi_compatibility())
       && gs.zp0 == gs.zp1
-      && (cvt_distance - original_distance).abs() > gs.gdi_cutin()
+      && cvt_distance.wrapping_sub(original_distance).abs() > gs.gdi_cutin()
     {
       cvt_distance = original_distance;
     }
-    // control value cutin and round
-    let mut distance = if (opcode & 4) != 0 {
-      if gs.zp0 == gs.zp1 {
-        delta = cvt_distance.wrapping_sub(original_distance).abs();
-        if delta > gs.gdi_cutin() {
-          cvt_distance = original_distance;
-        }
-      }
+    let mut distance = if round {
       gs.round(cvt_distance)
     } else {
       cvt_distance
@@ -863,10 +826,7 @@ impl Engine<'_> {
       }
     }
     if run {
-      if axis == CoordAxis::X {
-        gs.compatible_width
-          .apply(gs.zones[ZonePointer::Glyph as usize].points);
-      }
+      gs.apply_compatible_width(axis);
       gs.zone_mut(ZonePointer::Glyph).iup(axis)?;
     }
     Ok(())

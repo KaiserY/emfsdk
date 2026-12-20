@@ -1,9 +1,13 @@
+#![doc = include_str!("../README.md")]
+#![forbid(unsafe_code)]
+
 use proc_macro::TokenStream;
 use quote::{format_ident, quote};
 use syn::{
   Data, DeriveInput, Expr, ExprLit, Fields, Lit, Path, Type, parse_macro_input, spanned::Spanned,
 };
 
+/// Maps integer values to fieldless enum variants.
 #[proc_macro_derive(SdkEnum, attributes(sdk))]
 pub fn sdk_enum(input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as DeriveInput);
@@ -13,6 +17,7 @@ pub fn sdk_enum(input: TokenStream) -> TokenStream {
   }
 }
 
+/// Reads and writes the named fields of a fixed-layout struct in declaration order.
 #[proc_macro_derive(SdkObject, attributes(sdk))]
 pub fn sdk_object(input: TokenStream) -> TokenStream {
   let input = parse_macro_input!(input as DeriveInput);
@@ -167,14 +172,14 @@ fn sdk_validate(input: &DeriveInput) -> syn::Result<Option<Path>> {
 fn expand_sdk_enum(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   let name = &input.ident;
   let repr = sdk_repr(input)?;
-  let read_method = format_ident!("read_{repr}");
-  let write_method = format_ident!("write_{repr}");
-  let size = primitive_size_by_name(&repr).ok_or_else(|| {
+  let size = integer_size_by_name(&repr).ok_or_else(|| {
     syn::Error::new(
       input.span(),
       "SdkEnum repr must be one of u8/i8/u16/i16/u32/i32/u64/i64",
     )
   })?;
+  let read_method = format_ident!("read_{repr}");
+  let write_method = format_ident!("write_{repr}");
 
   let variants = match &input.data {
     Data::Enum(data) => &data.variants,
@@ -304,7 +309,11 @@ fn primitive_io(ty: &Type) -> Option<(proc_macro2::Ident, proc_macro2::Ident, u6
     return None;
   };
   let ident = path.path.get_ident()?.to_string();
-  let size = primitive_size_by_name(&ident)?;
+  let size = match ident.as_str() {
+    "f32" => 4,
+    "f64" => 8,
+    _ => integer_size_by_name(&ident)?,
+  };
   Some((
     format_ident!("read_{ident}"),
     format_ident!("write_{ident}"),
@@ -325,12 +334,12 @@ fn byte_array_len(ty: &Type) -> Option<&Expr> {
   Some(&array.len)
 }
 
-fn primitive_size_by_name(name: &str) -> Option<u64> {
+fn integer_size_by_name(name: &str) -> Option<u64> {
   match name {
     "u8" | "i8" => Some(1),
     "u16" | "i16" => Some(2),
-    "u32" | "i32" | "f32" => Some(4),
-    "u64" | "i64" | "f64" => Some(8),
+    "u32" | "i32" => Some(4),
+    "u64" | "i64" => Some(8),
     _ => None,
   }
 }
@@ -362,6 +371,17 @@ fn validate_integer_discriminant(expr: &Expr) -> syn::Result<()> {
 mod tests {
   use super::*;
   use syn::parse_quote;
+
+  #[test]
+  fn sdk_enum_rejects_invalid_repr_before_building_identifiers() {
+    for repr in ["f32", "f64", "not-an-identifier"] {
+      let input: DeriveInput = parse_quote! {
+        #[sdk(repr = #repr)]
+        enum Example { First = 1 }
+      };
+      assert!(expand_sdk_enum(&input).is_err());
+    }
+  }
 
   #[test]
   fn sdk_object_rejects_unknown_attributes() {

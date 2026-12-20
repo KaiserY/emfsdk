@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+- Switched raster rendering to Vello CPU. Added vector scene, bitmap layer,
+  and text extraction for Office metafiles.
+- Improved GDI and GDI+ text positioning, ClearType hinting, stroke geometry,
+  and playback of embedded JPEG and PNG bitmaps.
+- Fixed TrueType stack indexing, delta handling, rounding at integer limits,
+  and placement of twilight and phantom points.
+- Fixed UTF-16 serialization and code page handling for encoded strings.
+- Improved diagnostics for invalid `SdkEnum` representations.
+- Updated to Fontique 0.14, Skrifa 0.50, and Syn 3. Both crates now require
+  Rust 1.96.
+
 ## 0.2.0
 
 ### Changed

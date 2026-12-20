@@ -66,9 +66,7 @@ pub(super) fn draw(value: &EmfPlusDrawDriverStringData, state: &mut EmfVectorSta
   if units == 0.0 {
     return;
   }
-  let location = face
-    .axes()
-    .location(face_data.synthesis.variation_settings().iter().copied());
+  let location = face_data.location(&face);
   let metrics = face.glyph_metrics(FontSize::unscaled(), &location);
   let outlines = face.outline_glyphs();
   let cmap = face.charmap();

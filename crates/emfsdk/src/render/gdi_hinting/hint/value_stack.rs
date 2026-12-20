@@ -1,10 +1,10 @@
-// Adapted from skrifa 0.46.2; see render/gdi_hinting/{LICENSE-MIT,README.md}.
+// Adapted from Fontations (Skrifa). See render/gdi_hinting/{LICENSE-MIT,README.md}.
 //! Value stack for TrueType interpreter.
 //!
 use skrifa::raw::tables::glyf::bytecode::InlineOperands;
 use skrifa::raw::types::F26Dot6;
 
-use super::error::HintErrorKind;
+use super::HintErrorKind;
 
 use HintErrorKind::{ValueStackOverflow, ValueStackUnderflow};
 
@@ -102,17 +102,29 @@ impl<'a> ValueStack<'a> {
     Ok(self.pop()? as usize)
   }
 
-  /// Convenience method for popping a value intended as a count.
-  ///
-  /// When a negative value is encountered, returns an error in pedantic mode
-  /// or 0 otherwise.
-  pub fn pop_count_checked(&mut self) -> Result<usize, HintErrorKind> {
-    let value = self.pop()?;
-    if value < 0 && self.is_pedantic {
-      Err(HintErrorKind::InvalidStackValue(value))
+  /// Pop the count and all complete DELTAP or DELTAC pairs, in stack order.
+  /// Bound invalid counts by the available pairs before doing any arithmetic
+  /// or iteration, even when a non-pedantic pop would return zero.
+  pub fn pop_delta_pairs(
+    &mut self,
+  ) -> Result<impl Iterator<Item = (usize, i32)> + '_, HintErrorKind> {
+    let count = self.pop()?;
+    let available = self.len / 2;
+    let count = if count < 0 || count as usize > available {
+      if self.is_pedantic {
+        return Err(ValueStackUnderflow);
+      }
+      available
     } else {
-      Ok(value.max(0) as usize)
-    }
+      count as usize
+    };
+    let end = self.len;
+    self.len -= count * 2;
+    Ok(
+      self.values[self.len..end]
+        .rchunks_exact(2)
+        .map(|pair| (pair[1] as usize, pair[0])),
+    )
   }
 
   /// Applies a unary operation.
@@ -174,17 +186,28 @@ impl<'a> ValueStack<'a> {
     self.push(b)
   }
 
+  /// Pop a one-based depth for CINDEX or MINDEX and resolve it against
+  /// the remaining stack. In non-pedantic mode each instruction handles
+  /// an invalid index differently.
+  fn pop_index(&mut self) -> Result<Option<usize>, HintErrorKind> {
+    let k = self.pop()?;
+    if k > 0 && k as usize <= self.len {
+      Ok(Some(self.len - k as usize))
+    } else if self.is_pedantic {
+      Err(HintErrorKind::InvalidStackValue(k))
+    } else {
+      Ok(None)
+    }
+  }
+
   /// Copy the indexed element to the top of the stack.
   ///
   /// Implements the CINDEX[] instruction.
   ///
   /// See <https://learn.microsoft.com/en-us/typography/opentype/spec/tt_instructions#copy-the-indexed-element-to-the-top-of-the-stack>
   pub fn copy_index(&mut self) -> Result<(), HintErrorKind> {
-    let top_ix = self.len.checked_sub(1).ok_or(ValueStackUnderflow)?;
-    let index = *self.values.get(top_ix).ok_or(ValueStackUnderflow)? as usize;
-    let element_ix = top_ix.checked_sub(index).ok_or(ValueStackUnderflow)?;
-    self.values[top_ix] = self.values[element_ix];
-    Ok(())
+    let value = self.pop_index()?.map_or(0, |ix| self.values[ix]);
+    self.push(value)
   }
 
   /// Moves the indexed element to the top of the stack.
@@ -193,16 +216,9 @@ impl<'a> ValueStack<'a> {
   ///
   /// See <https://learn.microsoft.com/en-us/typography/opentype/spec/tt_instructions#move-the-indexed-element-to-the-top-of-the-stack>
   pub fn move_index(&mut self) -> Result<(), HintErrorKind> {
-    let top_ix = self.len.checked_sub(1).ok_or(ValueStackUnderflow)?;
-    let index = *self.values.get(top_ix).ok_or(ValueStackUnderflow)? as usize;
-    let element_ix = top_ix.checked_sub(index).ok_or(ValueStackUnderflow)?;
-    let new_top_ix = top_ix.checked_sub(1).ok_or(ValueStackUnderflow)?;
-    let value = self.values[element_ix];
-    self
-      .values
-      .copy_within(element_ix + 1..self.len, element_ix);
-    self.values[new_top_ix] = value;
-    self.len -= 1;
+    if let Some(ix) = self.pop_index()? {
+      self.values[ix..self.len].rotate_left(1);
+    }
     Ok(())
   }
 

@@ -1,7 +1,7 @@
-// Adapted from skrifa 0.46.2; see render/gdi_hinting/{LICENSE-MIT,README.md}.
+// Adapted from Fontations (Skrifa). See render/gdi_hinting/{LICENSE-MIT,README.md}.
 //! Tracking function call state.
 
-use super::{definition::Definition, error::HintErrorKind, program::Program};
+use super::{HintErrorKind, definition::Definition, program::Program};
 
 // FreeType provides a call stack with a depth of 32.
 // See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L502>

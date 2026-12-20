@@ -1,24 +1,55 @@
 # GDI ClearType interpreter adaptation
 
-`hint/` is adapted from the private TrueType interpreter in **skrifa 0.46.2**,
-`src/outline/glyf/hint/`, published by the Fontations project. It is used under
-the bundled MIT license. Original opcode documentation and execution budgets
-are retained. Upstream-only test helpers are omitted; the constructor accepts
-an input structure instead of suppressing Clippy's argument-count warning.
+The private TrueType interpreter in `hint/` follows
+[Fontations `6ece0a0b`](https://github.com/googlefonts/fontations/tree/6ece0a0b206bfbd9d0f790aa5ba7ab314d69f3e2/skrifa/src/outline/glyf/hint)
+under the [MIT license](LICENSE-MIT). The original port used Skrifa 0.46.2.
+The public dependency stays on the published Skrifa 0.50 API.
 
-Skrifa's public `Smooth(Lcd)` target suppresses horizontal point movement and
-reports subpixel positioning. Classic Windows GDI uses different semantics
-which cannot be selected through that API. This module supplies a private
-adapter without modifying fonts, dependency sources, or the upstream checkout.
+## Updating the interpreter
 
-Differences from the upstream interpreter:
+Use a Fontations checkout that contains the pinned commit and has the new
+revision at `HEAD`. Run these commands from the emfsdk root. Keep upstream
+file names and review opcode changes together with their tests. Update the
+source link and diff command after verification.
+
+```sh
+git -C ../fontations diff 6ece0a0b206bfbd9d0f790aa5ba7ab314d69f3e2 HEAD -- skrifa/src/outline/glyf/hint/
+cargo test -p emfsdk --all-features gdi_hinting
+cargo test -p emfsdk --all-features cleartype
+```
+
+- `hint/gdi.rs` holds the Windows `GETINFO` response, grid, cut-in and
+  movement policy. `hint/compatible.rs` records point links and applies the
+  monochrome advance before horizontal IUP. Keep the calls to both in
+  `engine/`, the IUP tie rules in `zone.rs` and the CVT scaling in `instance.rs`.
+- `hint/tests.rs` exercises the stack, delta instructions, rounding limits,
+  twilight coordinates and phantom points through small programs. Check
+  the native fixtures below before replacing any Windows behavior.
+
+## Public API boundary
+
+Skrifa 0.50 provides LCD hinting with a classic ClearType option. Neither
+setting exposes the Windows `GETINFO` response, fine-grid movement filters,
+or the compatible-width pass needed here. At 64 ppem, compare the bounds of
+the 64 glyphs in `../testdata/cleartype-instructions.ttf` using
+`ScalerFont::hinted`, `HintOptions::interpreter()`, and `RasterTarget::Lcd`
+against the native-tested adapter. With `with_classic_cleartype(true)`, 36
+glyph bounds differ. With `false`, 40 differ. Recheck both settings when
+upgrading Skrifa.
+
+Keep bytecode decoding, program and error types, and contour decomposition
+in `skrifa::raw`. The local interpreter runs static TrueType programs only.
+Glyphs borrow prepared control values and storage through `Cow` until a
+write. Variable fonts follow Skrifa's standard path.
+
+## Windows behavior
 
 - `GETINFO` reports the observed Windows interpreter version (42), integer
   origin positioning, the selected symmetric smoothing mode, and rotation for
   oblique glyphs. Horizontal baselines can request compatible widths. Vertical
   and oblique ClearType use natural widths. A transformed em component below
   1/16 device pixel is axis-aligned in the Windows readback.
-- Ordinary X movements run; delta instructions retain compatibility filtering.
+- Ordinary X movements run. Delta instructions retain compatibility filtering.
 - Projections with a nonzero X component use a 1/16-pixel grid during glyph
   execution, including diagonal projections and vertical freedom vectors.
   Control-value programs and pure Y projections retain the physical grid.
@@ -26,7 +57,7 @@ Differences from the upstream interpreter:
 - Compatible unrounded MIRP and nonzero-distance MSIRP honor CVT cut-in.
 - Function-entry signatures identify the two documented size/range delta
   helpers for X-axis `SHPIX` filtering. Guarded, prefixed and ordinary movement
-  functions retain their shifts; a wrapper calling a recognized helper does
+  functions retain their shifts. A wrapper calling a recognized helper does
   not disable that helper's filtering. This includes the TypeMan-style guarded
   exception without matching a font name or a single complete function body.
   Forty owned programs cover both signatures, nested calls, no-op prefixes,
@@ -75,10 +106,7 @@ for unsupported composites. Fixtures and generators are project-owned:
 `natural-composite-programs` checks cover reflected/translated, nested and
 multiple children; 32 `natural-composite-phantoms` checks distinguish current
 and original parent bearings with a nonzero metric origin. These native
-expectations require no installed fonts at test time. The system-font
-matrix and native observation scripts remain outside the repository under
-`/tmp/ooxmlsdk-bib-natural-api/` and
-`/tmp/ooxmlsdk-bug65649/visual-page23/`.
+expectations require no installed fonts at test time.
 
 References:
 
@@ -118,6 +146,4 @@ point was previously touched in Y. The ordinary SHPIX Y-touch exception must
 not re-enable a classified X delta. The inline-delta owned fixture now crosses
 X/Y touch, before/after IUP and compatible/natural widths: 160 portable checks,
 with 240 native observations including monochrome controls. The original 120
-native observations remain unchanged. Evidence: `/tmp/ooxmlsdk-tdf146802-20261030/native-y-touch-v5/`;
-GDB and staged native point readbacks isolate the source delta independently
-of final PDF comparison.
+native observations remain unchanged.

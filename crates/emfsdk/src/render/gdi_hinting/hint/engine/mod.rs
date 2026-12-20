@@ -1,4 +1,4 @@
-// Adapted from skrifa 0.46.2; see render/gdi_hinting/{LICENSE-MIT,README.md}.
+// Adapted from Fontations (Skrifa). See render/gdi_hinting/{LICENSE-MIT,README.md}.
 //! TrueType bytecode interpreter.
 
 mod arith;
@@ -18,14 +18,13 @@ mod storage;
 
 use skrifa::raw::{
   tables::glyf::bytecode::Instruction,
-  types::{F2Dot14, F26Dot6, Point},
+  types::{F26Dot6, Point},
 };
 
 use super::{
-  super::Outlines,
+  HintError, HintErrorKind,
   cvt::Cvt,
   definition::DefinitionState,
-  error::{HintError, HintErrorKind},
   graphics::{GraphicsState, RetainedGraphicsState},
   math,
   program::ProgramState,
@@ -46,12 +45,10 @@ pub struct Engine<'a> {
   program: ProgramState<'a>,
   graphics: GraphicsState<'a>,
   definitions: DefinitionState<'a>,
-  cvt: Cvt<'a>,
-  storage: Storage<'a>,
+  pub(super) cvt: Cvt<'a>,
+  pub(super) storage: Storage<'a>,
   value_stack: ValueStack<'a>,
   work_budget: WorkBudget,
-  axis_count: u16,
-  coords: &'a [F2Dot14],
 }
 
 pub struct EngineInputs<'a> {
@@ -64,13 +61,11 @@ pub struct EngineInputs<'a> {
   pub value_stack: ValueStack<'a>,
   pub twilight: Zone<'a>,
   pub glyph: Zone<'a>,
-  pub axis_count: u16,
-  pub coords: &'a [F2Dot14],
   pub is_composite: bool,
 }
 
 impl<'a> Engine<'a> {
-  pub fn new(outlines: &Outlines, inputs: EngineInputs<'a>) -> Self {
+  pub fn new(inputs: EngineInputs<'a>) -> Self {
     let EngineInputs {
       compatible_advance,
       program,
@@ -81,8 +76,6 @@ impl<'a> Engine<'a> {
       value_stack,
       twilight,
       glyph,
-      axis_count,
-      coords,
       is_composite,
     } = inputs;
     let point_count = if glyph.points.is_empty() {
@@ -100,15 +93,13 @@ impl<'a> Engine<'a> {
       ..Default::default()
     };
     Self {
+      work_budget: WorkBudget::new(cvt.len(), point_count),
       program,
       graphics,
       definitions,
       cvt,
       storage,
       value_stack,
-      work_budget: WorkBudget::new(outlines, point_count),
-      axis_count,
-      coords,
     }
   }
 
@@ -135,8 +126,7 @@ struct WorkBudget {
 }
 
 impl WorkBudget {
-  fn new(outlines: &Outlines, point_count: Option<usize>) -> Self {
-    let cvt_len = outlines.cvt_len as usize;
+  fn new(cvt_len: usize, point_count: Option<usize>) -> Self {
     // Compute limits for loop calls and backward jumps.
     // See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L6955>
     let loop_limit = if let Some(point_count) = point_count {

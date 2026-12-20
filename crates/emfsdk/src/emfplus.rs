@@ -1509,6 +1509,7 @@ impl EmfPlusBrushObject {
     self.parse_brush_data_with_validation(true)
   }
 
+  #[cfg(any(feature = "render", test))]
   pub(crate) fn parse_brush_data_relaxed(&self) -> Result<EmfPlusBrushData> {
     self.parse_brush_data_with_validation(false)
   }
@@ -4973,6 +4974,7 @@ impl EmfPlusRecord {
     self.as_ref().parse_data()
   }
 
+  #[cfg(feature = "render")]
   pub(crate) fn parse_data_relaxed(&self) -> Result<EmfPlusRecordData<'_>> {
     self.as_ref().parse_data_relaxed()
   }
@@ -4993,6 +4995,7 @@ impl<'a> EmfPlusRecordRef<'a> {
     self.parse_data_with_validation(true)
   }
 
+  #[cfg(feature = "render")]
   pub(crate) fn parse_data_relaxed(self) -> Result<EmfPlusRecordData<'a>> {
     self.parse_data_with_validation(false)
   }

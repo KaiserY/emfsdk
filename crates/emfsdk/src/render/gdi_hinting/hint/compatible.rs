@@ -8,10 +8,65 @@
 //! first-link, forward-reference and interpolation semantics are covered by
 //! native GDI coordinate-readback controls.
 
-use super::{F26Dot6, Point, math};
+use super::{
+  F26Dot6, PHANTOM_POINT_COUNT, Point,
+  graphics::{CoordAxis, GraphicsState},
+  math,
+  zone::ZonePointer,
+};
+
+impl GraphicsState<'_> {
+  fn tracks_width(&self) -> bool {
+    self.glyph_program && self.freedom_axis == CoordAxis::X && self.proj_axis == CoordAxis::X
+  }
+
+  pub fn apply_compatible_width(&mut self, axis: CoordAxis) {
+    if axis == CoordAxis::X {
+      self
+        .compatible_width
+        .apply(self.zones[ZonePointer::Glyph as usize].points);
+    }
+  }
+
+  pub fn link_width(
+    &mut self,
+    zone: ZonePointer,
+    point: usize,
+    parent_zone: ZonePointer,
+    parent: usize,
+  ) {
+    if self.tracks_width() && zone == ZonePointer::Glyph && parent_zone == ZonePointer::Glyph {
+      self.compatible_width.record(point, Link::Shift(parent));
+    }
+  }
+
+  pub fn interpolate_width(&mut self, point: usize, numerator: i32, denominator: i32) {
+    if self.tracks_width()
+      && self.zp0 == ZonePointer::Glyph
+      && self.zp1 == ZonePointer::Glyph
+      && self.zp2 == ZonePointer::Glyph
+    {
+      self.compatible_width.record(
+        point,
+        Link::Interpolate {
+          a: self.rp1,
+          b: self.rp2,
+          numerator,
+          denominator,
+        },
+      );
+    }
+  }
+
+  pub fn stem_width(&mut self, point: usize, black: bool) {
+    if self.tracks_width() && self.zp0 == ZonePointer::Glyph && self.zp1 == ZonePointer::Glyph {
+      self.compatible_width.stem(self.rp0, point, black);
+    }
+  }
+}
 
 #[derive(Clone, Copy, Debug)]
-pub(super) enum Link {
+enum Link {
   Shift(usize),
   Interpolate {
     a: usize,
@@ -36,7 +91,10 @@ impl CompatibleWidth {
     let Some(advance) = advance else {
       return Self::default();
     };
-    if point_count < 4 || advance.linear.to_bits() == 0 || advance.linear == advance.hinted {
+    if point_count < PHANTOM_POINT_COUNT
+      || advance.linear.to_bits() == 0
+      || advance.linear == advance.hinted
+    {
       return Self::default();
     }
     Self {
@@ -49,7 +107,7 @@ impl CompatibleWidth {
     }
   }
 
-  pub fn record(&mut self, point: usize, link: Link) {
+  fn record(&mut self, point: usize, link: Link) {
     if self.applied || point >= self.links.len().saturating_sub(4) {
       return;
     }
@@ -70,7 +128,7 @@ impl CompatibleWidth {
   /// follows the compatible advance. GDI also recognizes consecutive
   /// outline points for gray/white MIRP distances. Phantom links remain
   /// ordinary dependencies; they are not glyph stems.
-  pub fn stem(&mut self, parent: usize, point: usize, black: bool) {
+  fn stem(&mut self, parent: usize, point: usize, black: bool) {
     let count = self.links.len().saturating_sub(4);
     if self.applied || parent >= count || point >= count || parent == point {
       return;
@@ -83,12 +141,12 @@ impl CompatibleWidth {
     }
   }
 
-  pub fn apply(&mut self, points: &mut [Point<F26Dot6>]) {
+  fn apply(&mut self, points: &mut [Point<F26Dot6>]) {
     if self.applied || self.links.is_empty() || points.len() != self.links.len() {
       return;
     }
     self.applied = true;
-    let left = points.len() - 4;
+    let left = points.len() - PHANTOM_POINT_COUNT;
     let current_advance = (points[left + 1].x - points[left].x).to_bits();
     let adjustment = math::mul_div(
       current_advance,

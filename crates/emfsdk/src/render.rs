@@ -517,6 +517,20 @@ pub use vector::{
   extract_word_wmf_text_drawing,
 };
 
+/// Renders a metafile using the default options, returning `None` for
+/// unrecognized input. Pass `None` to detect the input format from its bytes.
+/// Check [`DecodedMetafile::content_type`] before saving the result because
+/// a single embedded image may be returned in its original encoding.
+///
+/// ```no_run
+/// # fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// let input = std::fs::read("input.emf")?;
+/// if let Some(image) = emfsdk::render::decode_metafile_as_raster(&input, None)? {
+///     println!("{} ({} bytes)", image.content_type, image.data.len());
+/// }
+/// # Ok(())
+/// # }
+/// ```
 pub fn decode_metafile_as_raster(
   data: &[u8],
   content_type: Option<&str>,
@@ -592,8 +606,8 @@ pub fn decode_wmf_as_gdi_raster_with_options(
     GdiPlusDcMode::WmfCompatible,
   )?
   .ok_or_else(|| "WMF white-background replay produced no raster".to_string())?;
-  let black = decoded_png_to_rgb(&black)?;
-  let white = decoded_png_to_rgb(&white)?;
+  let black = replay_to_rgb(&black)?;
+  let white = replay_to_rgb(&white)?;
   if black.width != white.width || black.height != white.height {
     return Err(RenderError::from(
       "WMF GDI replay dimensions differ".to_string(),
@@ -933,7 +947,7 @@ fn decode_transparent_metafile_as_raster(
       text_surface,
       dc_mode,
     )?;
-    raster.as_ref().map(decoded_png_to_rgb).transpose()
+    raster.as_ref().map(replay_to_rgb).transpose()
   };
   let black = [0; 3];
   let white = [255; 3];
@@ -4405,6 +4419,17 @@ struct RenderFontFace {
   synthetic_bold: bool,
 }
 
+impl RenderFontFace {
+  fn location(&self, face: &FontRef<'_>) -> skrifa::instance::Location {
+    face.axes().location(
+      self
+        .synthesis
+        .variation_settings()
+        .map(|(tag, value)| (FontTableTag::new(&tag.to_bytes()), value)),
+    )
+  }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct RenderHintingKey {
   font: RenderFontKey,
@@ -4769,9 +4794,7 @@ impl RenderFontCache {
   ) -> Option<(Vec<f32>, bool)> {
     let face_data = self.resolve_face(font)?.clone();
     let face = FontRef::from_index(face_data.font_data.as_ref(), face_data.face_index).ok()?;
-    let location = face
-      .axes()
-      .location(face_data.synthesis.variation_settings().iter().copied());
+    let location = face_data.location(&face);
     let charmap = face.charmap();
     let metrics = face.glyph_metrics(FontSize::new(ppem), LocationRef::from(&location));
     let design_metrics = face.glyph_metrics(FontSize::unscaled(), LocationRef::from(&location));
@@ -4828,7 +4851,7 @@ impl RenderFontCache {
           outline
             .draw(
               DrawSettings::hinted(hinting, false),
-              &mut skrifa::raw::model::pen::NullPen,
+              &mut skrifa::outline::pen::NullPen,
             )
             .ok()?
             .advance_width
@@ -4931,9 +4954,7 @@ impl RenderFontCache {
     }
     let metrics = self.resolve_face(font).and_then(|face_data| {
       let face = FontRef::from_index(face_data.font_data.as_ref(), face_data.face_index).ok()?;
-      let location = face
-        .axes()
-        .location(face_data.synthesis.variation_settings().iter().copied());
+      let location = face_data.location(&face);
       // The OpenType VDMX table records the hinted yMax/yMin that Windows
       // uses for device Font Height. Wine's load_VDMX follows the negative
       // LOGFONT path by selecting the exact device ppem; positive lfHeight
@@ -5035,9 +5056,7 @@ impl RenderFontCache {
     } else {
       1.0
     };
-    let location = face
-      .axes()
-      .location(face_data.synthesis.variation_settings().iter().copied());
+    let location = face_data.location(&face);
     let outlines = face.outline_glyphs();
     let charmap = face.charmap();
     let metrics = face.glyph_metrics(
@@ -13570,27 +13589,32 @@ fn wmf_arc_points(value: crate::wmf::WmfArcRecord, pie: bool) -> Vec<EmfPoint> {
   arc_segment_points(left, top, right, bottom, start, sweep, pie)
 }
 
-fn decoded_raster_to_rgb(raster: &DecodedMetafile) -> Result<Option<RasterPixels>, String> {
-  match raster.content_type {
-    "image/png" => {
-      let image = image::load_from_memory_with_format(&raster.data, image::ImageFormat::Png)
-        .map_err(|err| err.to_string())?
-        .to_rgb8();
-      let (width, height) = image.dimensions();
-      Ok(Some(RasterPixels {
-        width: width as usize,
-        height: height as usize,
-        rgb: image.into_raw(),
-      }))
-    }
-    "image/jpeg" => Ok(None),
-    _ => Ok(None),
-  }
+fn compressed_bitmap_to_rgb(
+  data: &[u8],
+  format: image::ImageFormat,
+) -> Result<RasterPixels, String> {
+  let image = image::load_from_memory_with_format(data, format)
+    .map_err(|err| err.to_string())?
+    .into_rgb8();
+  Ok(RasterPixels {
+    width: image.width() as usize,
+    height: image.height() as usize,
+    rgb: image.into_raw(),
+  })
 }
 
-fn decoded_png_to_rgb(raster: &DecodedMetafile) -> Result<RasterPixels, String> {
+fn decoded_raster_to_rgb(raster: &DecodedMetafile) -> Result<Option<RasterPixels>, String> {
+  let format = match raster.content_type {
+    "image/png" => image::ImageFormat::Png,
+    "image/jpeg" => image::ImageFormat::Jpeg,
+    _ => return Ok(None),
+  };
+  compressed_bitmap_to_rgb(&raster.data, format).map(Some)
+}
+
+fn replay_to_rgb(raster: &DecodedMetafile) -> Result<RasterPixels, String> {
   decoded_raster_to_rgb(raster)?
-    .ok_or_else(|| "metafile transparent replay did not produce a PNG raster".to_string())
+    .ok_or_else(|| "unsupported raster format for transparent metafile replay".to_string())
 }
 
 fn straight_rgba_from_black_white(black: &[u8], white: &[u8]) -> Result<Vec<u8>, String> {
@@ -13781,17 +13805,11 @@ fn device_independent_bitmap_to_rgb(
 ) -> Result<Option<RasterPixels>, String> {
   match dib.info.header.compression_kind() {
     Some(BitmapCompression::Png) => {
-      let image = image::load_from_memory_with_format(&dib.bits, image::ImageFormat::Png)
-        .map_err(|err| err.to_string())?
-        .to_rgb8();
-      let (width, height) = image.dimensions();
-      Ok(Some(RasterPixels {
-        width: width as usize,
-        height: height as usize,
-        rgb: image.into_raw(),
-      }))
+      compressed_bitmap_to_rgb(&dib.bits, image::ImageFormat::Png).map(Some)
     }
-    Some(BitmapCompression::Jpeg) => Ok(None),
+    Some(BitmapCompression::Jpeg) => {
+      compressed_bitmap_to_rgb(&dib.bits, image::ImageFormat::Jpeg).map(Some)
+    }
     Some(BitmapCompression::Rgb) if dib.info.header.bit_count() != 16 => dib_rgb_bits_to_rgb(
       &dib.info.header,
       &dib.bits,
@@ -21212,6 +21230,29 @@ mod tests {
       .unwrap();
     assert_eq!(decoded.content_type, "image/png");
     assert_eq!(decoded.data, [0x89, b'P', b'N', b'G']);
+  }
+
+  #[test]
+  fn embedded_jpeg_is_preserved_for_extraction_and_decoded_for_playback() {
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut bytes)
+      .encode(&[128; 12], 2, 2, image::ExtendedColorType::Rgb8)
+      .unwrap();
+    let mut info = bitmap_info(2, 2, 0, BitmapCompression::Jpeg.raw());
+    info[20..24].copy_from_slice(&(bytes.len() as u32).to_le_bytes());
+    let emf = metafile_with(stretch_record(info.clone(), bytes.clone()));
+    let raster = decode_metafile_as_raster(&emf, Some("image/x-emf"))
+      .unwrap()
+      .unwrap();
+    assert_eq!(raster.content_type, "image/jpeg");
+    assert_eq!(raster.data, bytes);
+    let dib = DeviceIndependentBitmap::from_parts(&info, &bytes).unwrap();
+    let pixels = device_independent_bitmap_to_rgb(&dib, DibColorUsage::RgbColors, None)
+      .unwrap()
+      .unwrap();
+    assert_eq!((pixels.width, pixels.height), (2, 2));
+    assert_eq!(pixels.rgb, [128; 12]);
+    assert_eq!(replay_to_rgb(&raster).unwrap().rgb, pixels.rgb);
   }
 
   #[test]

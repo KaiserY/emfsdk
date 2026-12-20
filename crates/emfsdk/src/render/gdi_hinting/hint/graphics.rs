@@ -1,9 +1,9 @@
-// Adapted from skrifa 0.46.2; see render/gdi_hinting/{LICENSE-MIT,README.md}.
+// Adapted from Fontations (Skrifa). See render/gdi_hinting/{LICENSE-MIT,README.md}.
 //! Graphics state for the TrueType interpreter.
 
 use super::{
   F26Dot6, Point, Target,
-  compatible::{CompatibleWidth, Link},
+  compatible::CompatibleWidth,
   round::RoundState,
   zone::{Zone, ZonePointer},
 };
@@ -120,54 +120,6 @@ pub struct GraphicsState<'a> {
 }
 
 impl GraphicsState<'_> {
-  pub fn link_width(
-    &mut self,
-    zone: ZonePointer,
-    point: usize,
-    parent_zone: ZonePointer,
-    parent: usize,
-  ) {
-    if self.glyph_program
-      && self.freedom_axis == CoordAxis::X
-      && self.proj_axis == CoordAxis::X
-      && zone == ZonePointer::Glyph
-      && parent_zone == ZonePointer::Glyph
-    {
-      self.compatible_width.record(point, Link::Shift(parent));
-    }
-  }
-
-  pub fn interpolate_width(&mut self, point: usize, numerator: i32, denominator: i32) {
-    if self.glyph_program
-      && self.freedom_axis == CoordAxis::X
-      && self.proj_axis == CoordAxis::X
-      && self.zp0 == ZonePointer::Glyph
-      && self.zp1 == ZonePointer::Glyph
-      && self.zp2 == ZonePointer::Glyph
-    {
-      self.compatible_width.record(
-        point,
-        Link::Interpolate {
-          a: self.rp1,
-          b: self.rp2,
-          numerator,
-          denominator,
-        },
-      );
-    }
-  }
-
-  pub fn stem_width(&mut self, point: usize, black: bool) {
-    if self.glyph_program
-      && self.freedom_axis == CoordAxis::X
-      && self.proj_axis == CoordAxis::X
-      && self.zp0 == ZonePointer::Glyph
-      && self.zp1 == ZonePointer::Glyph
-    {
-      self.compatible_width.stem(self.rp0, point, black);
-    }
-  }
-
   /// Returns the factor for scaling unscaled points to pixels.
   ///
   /// For composite glyphs, "unscaled" points are already scaled so we

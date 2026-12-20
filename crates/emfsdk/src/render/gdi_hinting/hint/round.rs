@@ -1,7 +1,7 @@
-// Adapted from skrifa 0.46.2; see render/gdi_hinting/{LICENSE-MIT,README.md}.
+// Adapted from Fontations (Skrifa). See render/gdi_hinting/{LICENSE-MIT,README.md}.
 //! Rounding state.
 
-use super::{super::F26Dot6, graphics::GraphicsState};
+use super::F26Dot6;
 
 /// Rounding strategies supported by the interpreter.
 #[derive(Copy, Clone, PartialEq, Eq, Default, Debug)]
@@ -75,7 +75,6 @@ impl RoundState {
     use super::math;
     use RoundMode::*;
     let distance = distance.to_bits();
-    let round_bias = self.threshold.wrapping_sub(self.phase);
     let neg_distance = distance.wrapping_neg();
     let result = match self.mode {
       // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L1958>
@@ -119,85 +118,27 @@ impl RoundState {
         }
       }
       // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L2145>
-      Super => {
-        if distance >= 0 {
-          let val = (distance.wrapping_add(round_bias) & self.period.wrapping_neg())
-            .wrapping_add(self.phase);
-          if val < 0 { self.phase } else { val }
-        } else {
-          let val = ((round_bias.wrapping_sub(distance)) & self.period.wrapping_neg())
-            .wrapping_neg()
-            .wrapping_sub(self.phase);
-          if val > 0 {
-            self.phase.wrapping_neg()
-          } else {
-            val
-          }
-        }
-      }
       // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L2199>
-      Super45 => {
-        if distance >= 0 {
-          let val = distance
-            .wrapping_add(round_bias)
-            .wrapping_div(self.period)
-            .wrapping_mul(self.period)
-            .wrapping_add(self.phase);
-          if val < 0 { self.phase } else { val }
+      Super | Super45 => {
+        // The biased magnitude can exceed i32::MAX even when the
+        // final grid position fits. Keep it wide through the sign check.
+        let period = i64::from(self.period);
+        let phase = i64::from(self.phase);
+        let biased = i64::from(distance).abs() + i64::from(self.threshold) - phase;
+        let grid = if self.mode == Super {
+          biased & -period
         } else {
-          let val = round_bias
-            .wrapping_sub(distance)
-            .wrapping_div(self.period)
-            .wrapping_mul(self.period)
-            .wrapping_neg()
-            .wrapping_sub(self.phase);
-          if val > 0 {
-            self.phase.wrapping_neg()
-          } else {
-            val
-          }
-        }
+          // Unlike masking, division truncates toward zero.
+          biased / period * period
+        };
+        let magnitude = grid + phase;
+        let magnitude = if magnitude < 0 { phase } else { magnitude };
+        let signed = if distance < 0 { -magnitude } else { magnitude };
+        signed.clamp(i32::MIN as i64, i32::MAX as i64) as i32
       }
       // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L1870>
       Off => distance,
     };
     F26Dot6::from_bits(result)
-  }
-}
-
-impl GraphicsState<'_> {
-  pub fn virtual_x_grid(&self) -> bool {
-    // GDI uses the fine grid for every projection with an X component,
-    // including diagonal projections and a non-horizontal freedom vector.
-    // Only a purely vertical projection retains the physical pixel grid.
-    self.target.gdi && self.glyph_program && self.proj_vector.x != 0
-  }
-  pub fn gdi_cutin(&self) -> F26Dot6 {
-    if self.virtual_x_grid() {
-      F26Dot6::from_bits(self.control_value_cutin.to_bits() / 16)
-    } else {
-      self.control_value_cutin
-    }
-  }
-  pub fn gdi_minimum(&self) -> F26Dot6 {
-    if self.virtual_x_grid() {
-      F26Dot6::from_bits(self.min_distance.to_bits() / 2)
-    } else {
-      self.min_distance
-    }
-  }
-
-  pub fn round(&self, distance: F26Dot6) -> F26Dot6 {
-    if self.virtual_x_grid() {
-      distance
-        .to_bits()
-        .checked_mul(16)
-        .map(|value| {
-          F26Dot6::from_bits(self.round_state.round(F26Dot6::from_bits(value)).to_bits() / 16)
-        })
-        .unwrap_or(distance)
-    } else {
-      self.round_state.round(distance)
-    }
   }
 }

@@ -96,6 +96,7 @@ fn vdmx_entries(table: &[u8]) -> Option<(&[u8], u8, u8)> {
 
 /// Positive LOGFONT height selects the first matching device cell or the
 /// preceding smaller entry. Above the table range the linear mapper applies.
+#[cfg(any(feature = "render", test))]
 pub(crate) fn vdmx_character_height_for_cell(table: &[u8], height: i32) -> Option<u16> {
   let (entries, _, _) = vdmx_entries(table)?;
   let mut previous = None;

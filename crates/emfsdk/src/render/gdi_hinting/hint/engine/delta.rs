@@ -1,11 +1,11 @@
-// Adapted from skrifa 0.46.2; see render/gdi_hinting/{LICENSE-MIT,README.md}.
+// Adapted from Fontations (Skrifa). See render/gdi_hinting/{LICENSE-MIT,README.md}.
 //! Managing delta exceptions.
 //!
 //! Implements 6 instructions.
 //!
 //! See <https://learn.microsoft.com/en-us/typography/opentype/spec/tt_instructions#managing-exceptions>
 
-use super::{super::graphics::CoordAxis, Engine, F26Dot6, OpResult};
+use super::{super::graphics::CoordAxis, Engine, F26Dot6, HintErrorKind, OpResult};
 use skrifa::raw::tables::glyf::bytecode::Opcode;
 
 impl Engine<'_> {
@@ -30,43 +30,27 @@ impl Engine<'_> {
   /// and <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L6509>
   pub(super) fn op_deltap(&mut self, opcode: Opcode) -> OpResult {
     let gs = &mut self.graphics;
-    let ppem = gs.ppem as u32;
+    let pairs = self.value_stack.pop_delta_pairs()?;
+    let Some(target) = delta_target(opcode, gs.ppem, gs.delta_base) else {
+      return Ok(());
+    };
     let point_count = gs.zp0().points.len();
-    let n = self.value_stack.pop_count_checked()?;
-    // Each exception requires two values on the stack so limit our
-    // count to prevent looping in non-pedantic mode (where the stack ops
-    // will produce 0 instead of an underflow error)
-    let n = n.min(self.value_stack.len() / 2);
-    let bias = match opcode {
-      Opcode::DELTAP2 => 16,
-      Opcode::DELTAP3 => 32,
-      _ => 0,
-    } + gs.delta_base as u32;
     let back_compat = gs.backward_compatibility;
     let did_iup = gs.did_iup_x && gs.did_iup_y;
-    for _ in 0..n {
-      let point_ix = self.value_stack.pop_usize()?;
-      let mut b = self.value_stack.pop()?;
-      // FreeType notes that some popular fonts contain invalid DELTAP
-      // instructions so out of bounds points are ignored.
-      // See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L6537>
+    for (point_ix, arg) in pairs {
+      // Some fonts contain invalid DELTAP references. Ignore just
+      // that pair unless the caller requested pedantic hinting.
       if point_ix >= point_count {
+        if gs.is_pedantic {
+          return Err(HintErrorKind::InvalidPointIndex(point_ix));
+        }
         continue;
       }
-      let mut c = (b as u32 & 0xF0) >> 4;
-      c += bias;
-      if ppem == c {
-        // Blindly copying FreeType here
-        // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L6565>
-        b = (b & 0xF) - 8;
-        if b >= 0 {
-          b += 1;
-        }
-        b *= 1 << (6 - gs.delta_shift as i32);
-        let distance = F26Dot6::from_bits(b);
+      if arg & 0xf0 == target {
+        let distance = delta_distance(arg, gs.delta_shift);
         if back_compat {
           if !did_iup
-            && (!gs.target.gdi || gs.freedom_vector.x == 0)
+            && (!gs.target.cleartype || gs.freedom_vector.x == 0)
             && ((gs.is_composite && gs.freedom_vector.y != 0)
               || gs.zp0().is_touched(point_ix, CoordAxis::Y)?)
           {
@@ -99,33 +83,45 @@ impl Engine<'_> {
   /// and <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L6604>
   pub(super) fn op_deltac(&mut self, opcode: Opcode) -> OpResult {
     let gs = &mut self.graphics;
-    let ppem = gs.ppem as u32;
-    let n = self.value_stack.pop_count_checked()?;
-    // Each exception requires two values on the stack so limit our
-    // count to prevent looping in non-pedantic mode (where the stack ops
-    // will produce 0 instead of an underflow error)
-    let n = n.min(self.value_stack.len() / 2);
-    let bias = match opcode {
-      Opcode::DELTAC2 => 16,
-      Opcode::DELTAC3 => 32,
-      _ => 0,
-    } + gs.delta_base as u32;
-    for _ in 0..n {
-      let cvt_ix = self.value_stack.pop_usize()?;
-      let mut b = self.value_stack.pop()?;
-      let mut c = (b as u32 & 0xF0) >> 4;
-      c += bias;
-      if ppem == c {
-        // See <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L6660>
-        b = (b & 0xF) - 8;
-        if b >= 0 {
-          b += 1;
+    let pairs = self.value_stack.pop_delta_pairs()?;
+    let Some(target) = delta_target(opcode, gs.ppem, gs.delta_base) else {
+      return Ok(());
+    };
+    for (cvt_ix, arg) in pairs {
+      if cvt_ix >= self.cvt.len() {
+        if gs.is_pedantic {
+          return Err(HintErrorKind::InvalidCvtIndex(cvt_ix));
         }
-        b *= 1 << (6 - gs.delta_shift as i32);
-        let cvt_val = self.cvt.get(cvt_ix)?;
-        self.cvt.set(cvt_ix, cvt_val + F26Dot6::from_bits(b))?;
+        continue;
+      }
+      if arg & 0xf0 == target {
+        let distance = delta_distance(arg, gs.delta_shift);
+        self.cvt.set(cvt_ix, self.cvt.get(cvt_ix)? + distance)?;
       }
     }
     Ok(())
   }
+}
+
+// FreeType consumes the pairs at every size but checks indices only in
+// the opcode's 16-ppem range, before matching each argument's high nibble.
+// <https://github.com/freetype/freetype/blob/VER-2-14-3/src/truetype/ttinterp.c#L5931-L6078>
+fn delta_target(opcode: Opcode, ppem: i32, base: u16) -> Option<i32> {
+  let start = i32::from(base)
+    + match opcode {
+      Opcode::DELTAP2 | Opcode::DELTAC2 => 16,
+      Opcode::DELTAP3 | Opcode::DELTAC3 => 32,
+      _ => 0,
+    };
+  (start..start + 16)
+    .contains(&ppem)
+    .then(|| (ppem - start) << 4)
+}
+
+fn delta_distance(arg: i32, shift: u16) -> F26Dot6 {
+  let mut steps = (arg & 0xf) - 8;
+  if steps >= 0 {
+    steps += 1;
+  }
+  F26Dot6::from_bits(steps << (6 - shift))
 }

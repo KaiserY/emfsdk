@@ -1,18 +1,16 @@
 //! Classic GDI ClearType hinting for static TrueType glyphs.
 //!
-//! Skrifa's public interpreter target preserves horizontal outlines. GDI uses
-//! a virtual horizontal grid and suppresses only delta-like moves. The private
-//! interpreter adaptation and its provenance are described in README.md.
+//! GDI uses a virtual horizontal grid, selective delta filtering and an optional
+//! compatible-width pass. See README.md for native controls and the boundary
+//! between the private interpreter and Skrifa.
 mod composite;
 mod hint;
 
-use super::{TinySkiaPath, TinySkiaPathBuilder};
+use super::{TinySkiaGlyphPathCollector, TinySkiaPath, TinySkiaPathBuilder};
+use skrifa::raw::tables::glyf::outline::{PathContourStart, outline_to_path};
 use skrifa::raw::{
   FontRef, TableProvider,
-  tables::{
-    glyf::{CompositeGlyphFlags, Glyph, PointFlags},
-    gvar::Gvar,
-  },
+  tables::glyf::{CompositeGlyphFlags, Glyph, PointFlags},
   types::{F26Dot6, Fixed, Point, Tag},
 };
 use skrifa::{
@@ -49,8 +47,7 @@ impl FontOrientation {
 #[derive(Clone, Copy, Debug, Default)]
 struct Target {
   orientation: FontOrientation,
-  gdi: bool,
-  monochrome: bool,
+  cleartype: bool,
   symmetric: bool,
   compatible_widths: bool,
 }
@@ -58,30 +55,12 @@ impl Target {
   fn is_rotated(self) -> bool {
     self.orientation == FontOrientation::Oblique
   }
-
-  fn is_smooth(self) -> bool {
-    !self.monochrome
-  }
-  fn preserve_linear_metrics(self) -> bool {
-    false
-  }
-  fn is_vertical_lcd(self) -> bool {
-    false
-  }
-  fn symmetric_rendering(self) -> bool {
-    self.symmetric
-  }
-  fn is_grayscale_cleartype(self) -> bool {
-    false
-  }
 }
 
 struct Outlines<'a> {
   font: FontRef<'a>,
   fpgm: &'a [u8],
   prep: &'a [u8],
-  gvar: Option<Gvar<'a>>,
-  cvt_len: u32,
   max_function_defs: u16,
   max_instruction_defs: u16,
   max_twilight_points: u16,
@@ -106,8 +85,6 @@ impl<'a> Outlines<'a> {
       prep: font
         .table_data(Tag::new(b"prep"))
         .map_or(&[], |d| d.as_bytes()),
-      gvar: None,
-      cvt_len: font.cvt().map_or(0, |t| t.len() as u32),
       max_function_defs: maxp.max_function_defs().unwrap_or_default(),
       max_instruction_defs: maxp.max_instruction_defs().unwrap_or_default(),
       max_twilight_points: maxp
@@ -219,40 +196,19 @@ impl GdiHinting {
     let scale = Fixed::from_bits((ppem * 64.0) as i32) / Fixed::from_bits(i32::from(upem));
     let rounded_ppem = ((scale * Fixed::from_bits(i32::from(upem))).to_bits() + 32) >> 6;
     let compatible_widths = compatible_widths && orientation == FontOrientation::Horizontal;
-    let mut instance = hint::HintInstance::default();
-    instance
-      .reconfigure(
-        &outlines,
-        scale.to_bits(),
-        rounded_ppem,
-        Target {
-          orientation,
-          gdi: true,
-          monochrome: false,
-          symmetric,
-          compatible_widths,
-        },
-        &[],
-      )
+    let configure =
+      |target| hint::HintInstance::new(&outlines, scale.to_bits(), rounded_ppem, target);
+    let instance = configure(Target {
+      orientation,
+      cleartype: true,
+      symmetric,
+      compatible_widths,
+    })
+    .ok()?;
+    let monochrome = compatible_widths
+      .then(|| configure(Target::default()))
+      .transpose()
       .ok()?;
-    let monochrome = if compatible_widths {
-      let mut mono = hint::HintInstance::default();
-      mono
-        .reconfigure(
-          &outlines,
-          scale.to_bits(),
-          rounded_ppem,
-          Target {
-            monochrome: true,
-            ..Default::default()
-          },
-          &[],
-        )
-        .ok()?;
-      Some(mono)
-    } else {
-      None
-    };
     instance.is_enabled().then_some(Self {
       instance,
       monochrome,
@@ -276,13 +232,24 @@ impl GdiHinting {
     if glyph.instructions().is_empty() {
       return None;
     }
-    let hinted = self.hint_simple(font, id, synthetic_bold)?;
-    path_from_points(
+    let mut hinted = self.hint_simple(font, id, synthetic_bold)?;
+    // Apply the phantom shift before computing off-curve midpoints in F26.6.
+    for point in &mut hinted.points {
+      point.x -= hinted.shift;
+    }
+    let mut builder = TinySkiaPathBuilder::new();
+    if !outline_to_path(
       &hinted.points,
       &hinted.flags,
       &hinted.contours,
-      hinted.shift,
-    )
+      PathContourStart::ScanBackward,
+      &mut TinySkiaGlyphPathCollector {
+        builder: &mut builder,
+      },
+    ) {
+      return None;
+    }
+    builder.finish()
   }
 
   fn natural_advance(&self, font: &FontRef<'_>, id: GlyphId, depth: usize) -> Option<F26Dot6> {
@@ -309,7 +276,7 @@ impl GdiHinting {
       // the parent program moves its own phantom points. Placement affects
       // the outline only, so a width query can skip the parent entirely.
       if let Some(component) = metrics_component {
-        return self.natural_advance(font, component.into(), depth + 1);
+        return self.natural_advance(font, component, depth + 1);
       }
       return self
         .hint_natural_composite(font, id, depth)
@@ -349,7 +316,7 @@ impl GdiHinting {
         Ok(points)
       })
       .ok()?;
-    let (mut scaled, mut flags, contours, mut phantom) = outline
+    let (mut scaled, mut flags, contours, phantom) = outline
       .with_scaled_glyf_outline(Size::new(self.ppem), LocationRef::default(), None, |o| {
         let shift = o.phantom_points[0].x;
         let points: Vec<_> = o
@@ -371,79 +338,46 @@ impl GdiHinting {
     let count = scaled.len();
     scaled.extend_from_slice(&phantom);
     flags.resize(scaled.len(), PointFlags::default());
-    let unhinted = scaled.clone();
-    let unhinted_flags = flags.clone();
-    let mut original = unhinted.clone();
-    let mut stack = vec![0; outlines.max_stack_elements as usize];
-    let mut cvt = vec![0; outlines.cvt_len as usize];
-    let mut storage = vec![0; outlines.max_storage as usize];
-    let mut twilight = vec![Point::default(); outlines.max_twilight_points as usize];
-    let mut twilight_original = twilight.clone();
-    let mut twilight_flags = vec![PointFlags::default(); twilight.len()];
-    let mut compatible_advance = None;
-    for (instance, mono) in self
-      .monochrome
-      .iter()
-      .map(|h| (h, true))
-      .chain(std::iter::once((&self.instance, false)))
-    {
-      scaled.copy_from_slice(&unhinted);
-      original.copy_from_slice(&unhinted);
-      flags.copy_from_slice(&unhinted_flags);
-      phantom.copy_from_slice(&unhinted[count..]);
-      for p in &mut scaled[count..] {
-        p.x = if mono {
-          p.x.round()
-        } else {
-          F26Dot6::from_bits(p.x.to_bits().saturating_add(2) & !3)
-        };
-        p.y = p.y.round();
-      }
-      instance
-        .hint(
-          &outlines,
-          &mut hint::HintOutline {
-            glyph_id: id,
-            compatible_advance: if mono { None } else { compatible_advance },
-            unscaled: &unscaled,
-            scaled: &mut scaled,
-            original_scaled: &mut original,
-            flags: &mut flags,
-            contours: &contours,
-            phantom: &mut phantom,
-            bytecode: instructions,
-            stack: &mut stack,
-            cvt: &mut cvt,
-            storage: &mut storage,
-            twilight_scaled: &mut twilight,
-            twilight_original_scaled: &mut twilight_original,
-            twilight_flags: &mut twilight_flags,
-            is_composite: false,
-            coords: &[],
-          },
-          true,
-        )
-        .ok()?;
-      if mono {
-        // The small-font simulation adds one device pixel to the hinted
-        // advance. In design space it adds 1/50 em, truncated to whole font
-        // units *before* scaling the combined advance. Native coordinate
-        // readback distinguishes these two quantities at the IUP[X] step.
-        let hinted = scaled[count + 1].x - scaled[count].x;
-        compatible_advance = Some(if synthetic_bold {
-          let design = unscaled[count + 1].x - unscaled[count].x + self.bold_design_units;
-          hint::CompatibleAdvance {
-            linear: F26Dot6::from_bits((self.scale * Fixed::from_bits(design)).to_bits()),
-            hinted: hinted + F26Dot6::ONE,
-          }
-        } else {
-          hint::CompatibleAdvance {
-            linear: unhinted[count + 1].x - unhinted[count].x,
-            hinted,
-          }
-        });
-      }
+    let mut scratch = hint::Scratch::default();
+    let mut input = hint::HintOutline {
+      glyph_id: id,
+      compatible_advance: None,
+      unscaled: &unscaled,
+      scaled: &mut scaled,
+      flags: &mut flags,
+      contours: &contours,
+      bytecode: instructions,
+      is_composite: false,
+    };
+    if let Some(mono) = &self.monochrome {
+      // The monochrome pass contributes only the advance. Natural widths
+      // skip this pass and never need a second copy of the points or flags.
+      let mut measured = hint::HintOutline {
+        scaled: &mut input.scaled.to_vec(),
+        flags: &mut input.flags.to_vec(),
+        ..input
+      };
+      mono.hint(&outlines, &mut measured, &mut scratch).ok()?;
+      let hinted = measured.scaled[count + 1].x - measured.scaled[count].x;
+      input.compatible_advance = Some(if synthetic_bold {
+        // GDI adds a pixel after hinting, but adds 1/50 em in whole design
+        // units before scaling the linear advance used by IUP[X].
+        let design = unscaled[count + 1].x - unscaled[count].x + self.bold_design_units;
+        hint::CompatibleAdvance {
+          linear: F26Dot6::from_bits((self.scale * Fixed::from_bits(design)).to_bits()),
+          hinted: hinted + F26Dot6::ONE,
+        }
+      } else {
+        hint::CompatibleAdvance {
+          linear: phantom[1].x - phantom[0].x,
+          hinted,
+        }
+      });
     }
+    let shift = self
+      .instance
+      .hint(&outlines, &mut input, &mut scratch)
+      .ok()?;
     let advance = scaled[count + 1].x - scaled[count].x;
     scaled.truncate(count);
     flags.truncate(count);
@@ -451,61 +385,10 @@ impl GdiHinting {
       points: scaled,
       flags,
       contours,
-      shift: phantom[0].x,
+      shift,
       advance,
     })
   }
-}
-
-fn path_from_points(
-  points: &[Point<F26Dot6>],
-  flags: &[PointFlags],
-  contours: &[u16],
-  shift: F26Dot6,
-) -> Option<TinySkiaPath> {
-  let mut b = TinySkiaPathBuilder::new();
-  let mut start = 0;
-  let midpoint = |a: Point<F26Dot6>, c: Point<F26Dot6>| {
-    Point::new(
-      F26Dot6::from_bits(a.x.to_bits().wrapping_add(c.x.to_bits()) / 2),
-      F26Dot6::from_bits(a.y.to_bits().wrapping_add(c.y.to_bits()) / 2),
-    )
-  };
-  for &last in contours {
-    let end = usize::from(last) + 1;
-    let mut contour: Vec<_> = points
-      .get(start..end)?
-      .iter()
-      .zip(flags.get(start..end)?)
-      .map(|(p, f)| (Point::new(p.x - shift, p.y), f.is_on_curve()))
-      .collect();
-    let &(first, on) = contour.first()?;
-    let &(last, last_on) = contour.last()?;
-    let first = if on {
-      contour.remove(0).0
-    } else if last_on {
-      contour.pop()?.0
-    } else {
-      midpoint(first, last)
-    };
-    b.move_to(first.x.to_f32(), first.y.to_f32());
-    contour.push((first, true));
-    let mut i = 0;
-    while let Some(&(p, on)) = contour.get(i) {
-      if on {
-        b.line_to(p.x.to_f32(), p.y.to_f32());
-        i += 1;
-      } else {
-        let &(next, on) = contour.get(i + 1)?;
-        let end = if on { next } else { midpoint(p, next) };
-        b.quad_to(p.x.to_f32(), p.y.to_f32(), end.x.to_f32(), end.y.to_f32());
-        i += if on { 2 } else { 1 };
-      }
-    }
-    b.close();
-    start = end;
-  }
-  b.finish()
 }
 
 #[cfg(test)]

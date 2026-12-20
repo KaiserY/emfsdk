@@ -32,8 +32,7 @@ impl GdiHinting {
       return self.hint_simple(font, id, false);
     };
     let instructions = glyph.instructions().filter(|code| !code.is_empty())?;
-    let upem = font.head().ok()?.units_per_em();
-    let scale = Fixed::from_bits((self.ppem * 64.0) as i32) / Fixed::from_bits(i32::from(upem));
+    let scale = self.scale;
     let mut points = Vec::<Point<F26Dot6>>::new();
     let mut flags = Vec::<PointFlags>::new();
     let mut contours = Vec::<u16>::new();
@@ -59,7 +58,7 @@ impl GdiHinting {
       {
         return None;
       }
-      let child = self.hint_natural_composite(font, component.glyph.into(), depth + 1)?;
+      let child = self.hint_natural_composite(font, component.glyph, depth + 1)?;
       let base = u16::try_from(points.len()).ok()?;
       let point_count = points.len().checked_add(child.points.len())?;
       u16::try_from(point_count).ok()?;
@@ -111,22 +110,9 @@ impl GdiHinting {
       .iter()
       .map(|point| point.map(F26Dot6::to_bits))
       .collect();
-    let mut original = points.clone();
-    for point in &mut points[count..] {
-      // GDI Natural uses the same 1/16px horizontal phantom grid as simple
-      // glyphs. Native GC readback controls distinguish current from original
-      // phantom coordinates; whole-pixel preparation loses bearing fractions.
-      point.x = F26Dot6::from_bits(point.x.to_bits().saturating_add(2) & !3);
-      point.y = point.y.round();
-    }
     let outlines = Outlines::new(font)?;
-    let mut stack = vec![0; outlines.max_stack_elements as usize];
-    let mut cvt = vec![0; outlines.cvt_len as usize];
-    let mut storage = vec![0; outlines.max_storage as usize];
-    let mut twilight = vec![Point::default(); outlines.max_twilight_points as usize];
-    let mut twilight_original = twilight.clone();
-    let mut twilight_flags = vec![PointFlags::default(); twilight.len()];
-    self
+    let mut scratch = hint::Scratch::default();
+    let shift = self
       .instance
       .hint(
         &outlines,
@@ -135,21 +121,12 @@ impl GdiHinting {
           compatible_advance: None,
           unscaled: &unscaled,
           scaled: &mut points,
-          original_scaled: &mut original,
           flags: &mut flags,
           contours: &contours,
-          phantom: &mut phantom,
           bytecode: instructions,
-          stack: &mut stack,
-          cvt: &mut cvt,
-          storage: &mut storage,
-          twilight_scaled: &mut twilight,
-          twilight_original_scaled: &mut twilight_original,
-          twilight_flags: &mut twilight_flags,
           is_composite: true,
-          coords: &[],
         },
-        true,
+        &mut scratch,
       )
       .ok()?;
     let advance = points[count + 1].x - points[count].x;
@@ -159,7 +136,7 @@ impl GdiHinting {
       points,
       flags,
       contours,
-      shift: phantom[0].x,
+      shift,
       advance,
     })
   }

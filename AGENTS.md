@@ -1,137 +1,72 @@
-# Repository Guidelines
+# Working on emfsdk
 
-This repository implements a Rust SDK for EMF, EMF+, and WMF parsing/writing.
-Keep this file short and stable. Treat the Microsoft specs as the source of
-truth and sibling implementations as behavioral references.
+This workspace owns the EMF, EMF+ and WMF SDK, derive macros, renderer and
+private unit tests. `../ooxmlsdk` already consumes the renderer for layout and
+PDF output. Check `Cargo.toml` for the current version and Rust requirement,
+`README.md` for public usage and `CHANGELOG.md` for release changes.
 
-## Project Stage
+## Find the relevant evidence
 
-Version 0.1.0 is published and 0.2.0 development is underway. The goal remains
-full typed coverage of EMF/EMF+/WMF fields with read/write roundtrip support.
+Paths below start at the workspace root. Read the row for the change.
 
-Prefer this order:
+| Change | Implementation and evidence |
+| --- | --- |
+| Record format | `crates/emfsdk/src/{emf,emfplus,wmf}.rs` and `common.rs`. Search `../ooxmlsdk-test-suite/references/references/` for MS-EMF, MS-EMFPLUS or MS-WMF. Check the original DOCX in `../ooxmlsdk-test-suite/references/` for field definitions, offsets and ambiguous tables. |
+| Text or images | `string.rs`, `font.rs`, `bitmap.rs`. Check the source charset, byte order, DIB header and compression before changing playback. |
+| Playback or extraction | `render.rs` and `render/`. Distinguish raster playback from vector, bitmap and text extraction. For GDI, read `render/gdi_hinting/README.md` and `render/testdata/README.md` before changing the interpreter or its native controls. |
+| Office placement or output | Start at `../ooxmlsdk-test-suite/docs/ooxmlsdk-pdf-test/corpus_pdf_conv.md`. Trace the affected path through `ooxmlsdk-layout` and `ooxmlsdk-pdf`. Match the configured Office PDF and its export options. |
+| External fixtures | `../ooxmlsdk-test-suite/crates/emfsdk-test/tests/` and `../ooxmlsdk-test-suite/docs/emfsdk-test/`. Follow that workspace's `AGENTS.md` for corpus, licenses and integration tests. |
 
-1. model known records and fields as Rust types
-2. preserve raw only for unknown records, unknown extensions, padding, blobs, or
-   fields that need raw/text state for roundtrip
-3. keep the raw record container as a fallback while typed coverage grows
+Use the Microsoft specs for wire semantics. Compare local LibreOffice
+(`../core`) and Apache POI (`../poi`) for producer quirks. When local evidence
+is insufficient, consult upstream sources or isolate the behavior in a probe.
 
-Do not integrate this crate into `../ooxmlsdk` until the local API and
-roundtrip behavior are more mature.
+## Contracts
 
-Parsing and writing are compatibility-first by default. Preserve input bytes
-when typed reconstruction would lose information, expose that through
-compatibility diagnostics, and keep strict validation explicitly opt-in.
+- Compatible reads preserve bytes and report diagnostics. Strict validation is
+  opt-in. Test typed reconstruction and byte-exact writing, including extensions,
+  padding and unknown records. Account for compatibility fallbacks and scan errors.
+- Type known fields. Preserve opaque data where reconstruction would lose bytes.
+  Borrow read-only payloads. Use `SdkString::Raw/Text` for editable encoded text
+  and the `bitflags` method `from_bits_retain` for unknown flag bits.
+- Use plain structs and `SdkObject` for fixed field order, `SdkEnum` for numeric
+  alternatives. Keep dispatch, offsets, strings, bitmaps and conditional layouts
+  explicit. Avoid introducing a generator for individual records.
+- EMF sizes count bytes. WMF sizes count WORDs. Check offset origins against
+  the record header. EMF+ uses Type, Flags, Size and DataSize inside comments.
+- Keep first-party Rust safe. Reuse public upstream APIs where native controls
+  agree. Preserve attribution and test the Windows-specific behavior that
+  requires a private adaptation. Keep imported fixtures in the suite.
 
-## Primary References
+## Verification
 
-Spec truth:
+Run one Cargo command at a time from its workspace root with the default
+`target/`. Wait for completion, including lock waits, before another repository
+command. Use existing tests for probes. Do not create helper Cargo projects.
 
-- `../ooxmlsdk-test-suite/references/[MS-EMF]-240423.docx`
-- `../ooxmlsdk-test-suite/references/[MS-EMFPLUS]-240423.docx`
-- `../ooxmlsdk-test-suite/references/[MS-WMF]-240423.docx`
+Start with the affected test. For SDK changes run `cargo fmt --all` and
+`cargo test`. For rendering, dependency changes or release review also run
 
-Searchable Markdown is generated under
-`../ooxmlsdk-test-suite/references/references/`. DOCX preserves more table and
-heading structure; if extraction looks odd, verify the DOCX before changing
-semantics.
+```sh
+cargo test --all-features
+cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+```
 
-Implementation references:
+From `../ooxmlsdk-test-suite`, run `cargo test -p emfsdk-test -- --nocapture`
+for real-file coverage. For shared playback changes also check
+`ooxmlsdk-layout-test` and `ooxmlsdk-pdf-test`. A green unit test does not
+establish configured Office fidelity.
 
-- `../core`: LibreOffice EMF/WMF/EMF+ behavior and compatibility handling
-- `../poi`: Apache POI record models and parser behavior
-- `../ooxmlsdk`: current temporary EMF/WMF usage to replace later
-- `../ooxmlsdk-test-suite`: full corpus and Office-embedded roundtrip tests,
-  plus the fixture/license boundary
+For release review check the declared minimum Rust version, both crate versions,
+the derive dependency and the packaged contents. The crate license links point
+to the workspace originals. Verify both archives with
+`cargo package --workspace --registry crates-io --locked --all-features`.
+With a registry mirror, [Cargo #17196](https://github.com/rust-lang/cargo/issues/17196)
+can hide the new derive archive during a joint dry run. Check the source
+replacement before changing versions. Release order is `emfsdk-derive` first,
+then `emfsdk` once the index exposes the matching version.
 
-Use local checkouts first. Browse only when local sources are missing or clearly
-insufficient.
-
-## Design Rules
-
-- Keep fixed-layout structs as plain Rust structs.
-- Use `#[derive(SdkObject)]` only for simple fixed field order read/write.
-- Use `#[derive(SdkEnum)]` only for numeric one-of enums.
-- Do not add a macro when ordinary Rust types/functions express the rule clearly.
-- Do not build a schema/codegen layer unless there is a concrete maintenance
-  need.
-- Do not macro-generate record dispatch, offsets, bitmap payloads, strings, or
-  EMF+ optional data. Hand-written code is clearer and easier to tune.
-- Use `bitflags` directly for flags. Preserve unknown bits with
-  `from_bits_retain`.
-- Avoid `String` unless the API needs editable text. Use `SdkString::Raw/Text`
-  for encoded strings that need roundtrip behavior.
-- Avoid cloning/owning binary data unless it must be editable or outlive the
-  source buffer.
-- Unknown records should remain raw. Known records should be typed as much as
-  possible, with raw fields only for necessary extensions/padding/blob data.
-
-## Dev Loop
-
-Run commands from the repository root.
-
-### Command Discipline
-
-- Run Cargo commands sequentially; do not start another Cargo command while one
-  is still running.
-- Do not set `CARGO_TARGET_DIR`; use the default workspace `target/`.
-- After starting a Cargo command, wait for the final result before inspecting
-  diffs, launching follow-up checks, or starting another repository command.
-- If Cargo reports a target lock or another Cargo process is active, wait for
-  that Cargo command to finish. Do not start competing commands to probe it.
-- Do not create temporary Cargo projects, helper manifests, or throwaway crates
-  for debugging. Use this workspace's tests and existing source instead.
-
-Default loop:
-
-1. `cargo fmt --all`
-2. `cargo test`
-
-Before broader changes or review:
-
-1. `cargo fmt --all`
-2. `cargo test --all-features`
-3. `cargo clippy --workspace --all-targets --all-features -- -D warnings`
-
-This repository is currently small. Do not add heavier lanes unless the
-workspace grows or a change needs them.
-
-## Corpus And Tests
-
-- Keep focused unit tests next to the code they protect.
-- Full corpus roundtrip tests belong in `../ooxmlsdk-test-suite`, not this repo.
-- Roundtrip tests must exercise typed parse/write and exact byte comparison;
-  compatibility fallbacks and scan failures must be counted, never silently
-  skipped.
-- Temporary local corpus copies are acceptable during exploration, but remove
-  them before finalizing changes.
-- Do not add copyrighted corpus files to this repository.
-
-## Cargo.lock
-
-Commit `Cargo.lock` for this workspace. This is an application-style SDK
-workspace with tests and derive tooling, and lockfile stability is useful during
-pre-1.0 development.
-
-## Git Guidance
-
-- Inspect `git status --short` before summarizing work.
-- Do not stage, commit, amend, or rewrite history unless explicitly asked.
-- If asked whether changes can be committed, report verification status and
-  suggest a commit message.
-- Keep commit subjects short, imperative, and based on repository state.
-
-Suggested subject style:
-
-- `Improve compatible metafile round trips`
-
-## Common Pitfalls
-
-- EMF record sizes are bytes; WMF record sizes are WORDs.
-- EMF+ records use `Type/Flags/Size/DataSize` and usually live inside
-  `EMR_COMMENT_EMFPLUS`.
-- Some spec fields are offsets from the record start, not from payload start.
-- DIB bitmap offsets point to record-relative bitmap buffers.
-- WMF and ANSI EMF strings are not guaranteed to be UTF-8.
-- Reserved fields and padding may be nonzero in real files; preserve raw only
-  where typed reconstruction would lose data.
+Keep `Cargo.lock` tracked. Inspect `git status --short` and `git diff --check`,
+preserve unrelated edits and report what was verified. Leave staging, commits,
+history changes and publication to the user unless explicitly requested.

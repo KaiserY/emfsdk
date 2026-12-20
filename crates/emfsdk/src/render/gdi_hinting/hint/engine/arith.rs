@@ -1,4 +1,4 @@
-// Adapted from skrifa 0.46.2; see render/gdi_hinting/{LICENSE-MIT,README.md}.
+// Adapted from Fontations (Skrifa). See render/gdi_hinting/{LICENSE-MIT,README.md}.
 //! Arithmetic and math instructions.
 //!
 //! Implements 10 instructions.

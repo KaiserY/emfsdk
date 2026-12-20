@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
-use encoding_rs::{Encoding, UTF_8, UTF_16LE, WINDOWS_1252};
+use codepage::to_encoding_no_replacement;
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE, WINDOWS_1252};
 
 use crate::common::{Error, Reader, Result};
 
@@ -35,41 +36,28 @@ impl SdkEncoding {
         "Unicode low-byte strings use the SDK's direct byte mapping",
       )),
       Self::Windows1252 => Ok(WINDOWS_1252),
-      Self::CodePage(code_page) => code_page_encoding(code_page).ok_or_else(|| {
-        Error::encoding(
-          self.label(),
-          "code page is not supported by the current encoder table",
-        )
-      }),
-      Self::WmfCharset(charset) => {
-        let code_page = wmf_charset_code_page(charset).ok_or_else(|| {
-          Error::encoding(
-            self.label(),
-            "WMF charset does not have a code page mapping",
-          )
-        })?;
-        code_page_encoding(code_page).ok_or_else(|| {
-          Error::encoding(
-            self.label(),
-            "WMF charset code page is not supported by the current encoder table",
-          )
-        })
-      }
+      Self::CodePage(code_page) => to_encoding_no_replacement(code_page)
+        .ok_or_else(|| Error::encoding(self.label(), "unsupported code page")),
+      Self::WmfCharset(charset) => wmf_charset_code_page(charset)
+        .and_then(to_encoding_no_replacement)
+        .ok_or_else(|| Error::encoding(self.label(), "unsupported WMF charset")),
     }
   }
 
   pub fn decode(self, bytes: &[u8]) -> Result<String> {
+    self.decode_str(bytes).map(Cow::into_owned)
+  }
+
+  fn decode_str(self, bytes: &[u8]) -> Result<Cow<'_, str>> {
     if self == Self::UnicodeLowByte {
-      return Ok(bytes.iter().map(|value| char::from(*value)).collect());
+      return Ok(Cow::Owned(bytes.iter().copied().map(char::from).collect()));
     }
-    let (text, _, had_errors) = self.encoding_rs()?.decode(bytes);
-    if had_errors {
-      return Err(Error::encoding(
-        self.label(),
-        "input bytes are not valid for this encoding",
-      ));
-    }
-    Ok(text.into_owned())
+    // Metafile fields specify their encoding. A leading byte sequence that
+    // resembles a BOM is part of the field and must survive an edit.
+    self
+      .encoding_rs()?
+      .decode_without_bom_handling_and_without_replacement(bytes)
+      .ok_or_else(|| Error::encoding(self.label(), "input bytes are not valid for this encoding"))
   }
 
   pub fn encode(self, value: &str) -> Result<Vec<u8>> {
@@ -82,7 +70,15 @@ impl SdkEncoding {
         })
         .collect();
     }
-    let (bytes, _, had_errors) = self.encoding_rs()?.encode(value);
+    let encoding = self.encoding_rs()?;
+    // encoding_rs uses UTF-8 as the web output encoding for both UTF-16 variants.
+    if encoding == UTF_16LE {
+      return Ok(value.encode_utf16().flat_map(u16::to_le_bytes).collect());
+    }
+    if encoding == UTF_16BE {
+      return Ok(value.encode_utf16().flat_map(u16::to_be_bytes).collect());
+    }
+    let (bytes, _, had_errors) = encoding.encode(value);
     if had_errors {
       return Err(Error::encoding(
         self.label(),
@@ -140,7 +136,7 @@ impl SdkString {
 
   pub fn as_str(&self) -> Result<Cow<'_, str>> {
     match self {
-      Self::Raw { bytes, encoding } => Ok(Cow::Owned(encoding.decode(bytes)?)),
+      Self::Raw { bytes, encoding } => encoding.decode_str(bytes),
       Self::Text { value, .. } => Ok(Cow::Borrowed(value)),
     }
   }
@@ -180,28 +176,6 @@ impl SdkString {
       Self::Raw { bytes, encoding } => encoding.decode(&bytes),
       Self::Text { value, .. } => Ok(value),
     }
-  }
-}
-
-fn code_page_encoding(code_page: u16) -> Option<&'static Encoding> {
-  match code_page {
-    65001 => Some(UTF_8),
-    1200 => Some(UTF_16LE),
-    874 => Encoding::for_label(b"windows-874"),
-    932 => Encoding::for_label(b"shift_jis"),
-    936 => Encoding::for_label(b"gbk"),
-    949 => Encoding::for_label(b"euc-kr"),
-    950 => Encoding::for_label(b"big5"),
-    1250 => Encoding::for_label(b"windows-1250"),
-    1251 => Encoding::for_label(b"windows-1251"),
-    1252 => Some(WINDOWS_1252),
-    1253 => Encoding::for_label(b"windows-1253"),
-    1254 => Encoding::for_label(b"windows-1254"),
-    1255 => Encoding::for_label(b"windows-1255"),
-    1256 => Encoding::for_label(b"windows-1256"),
-    1257 => Encoding::for_label(b"windows-1257"),
-    1258 => Encoding::for_label(b"windows-1258"),
-    _ => None,
   }
 }
 
@@ -246,6 +220,39 @@ mod tests {
     let mut value = SdkString::raw(b"abc".to_vec(), SdkEncoding::Utf8);
     value.to_mut_string().unwrap().push('d');
     assert_eq!(value.encoded_bytes().unwrap().as_ref(), b"abcd");
+  }
+
+  #[test]
+  fn editing_utf16_preserves_code_units_and_byte_order() {
+    for (encoding, bytes) in [
+      (SdkEncoding::Utf16Le, [0x2d, 0x4e, 0x3d, 0xd8, 0x00, 0xde]),
+      (
+        SdkEncoding::CodePage(1200),
+        [0x2d, 0x4e, 0x3d, 0xd8, 0x00, 0xde],
+      ),
+      (
+        SdkEncoding::CodePage(1201),
+        [0x4e, 0x2d, 0xd8, 0x3d, 0xde, 0x00],
+      ),
+    ] {
+      let mut text = SdkString::raw(bytes[..2].to_vec(), encoding);
+      text.to_mut_string().unwrap().push('😀');
+      assert_eq!(text.encoded_bytes().unwrap().as_ref(), bytes);
+      assert_eq!(encoding.decode(&bytes).unwrap(), "中😀");
+      assert!(encoding.decode(&bytes[..5]).is_err());
+    }
+  }
+
+  #[test]
+  fn explicit_encoding_controls_decoding() {
+    assert_eq!(
+      SdkEncoding::Windows1252.decode(&[0xff, 0xfe]).unwrap(),
+      "ÿþ"
+    );
+    assert_eq!(SdkEncoding::WmfCharset(77).decode(&[0x80]).unwrap(), "Ä");
+    assert_eq!(SdkEncoding::CodePage(10000).encode("Ä").unwrap(), [0x80]);
+    assert!(SdkEncoding::CodePage(50227).decode(b"abc").is_err());
+    assert!(SdkEncoding::CodePage(0xffff).encode("abc").is_err());
   }
 
   #[test]

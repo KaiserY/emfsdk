@@ -1,4 +1,4 @@
-// Adapted from skrifa 0.46.2; see render/gdi_hinting/{LICENSE-MIT,README.md}.
+// Adapted from Fontations (Skrifa). See render/gdi_hinting/{LICENSE-MIT,README.md}.
 //! Managing the graphics state.
 //!
 //! Implements 45 instructions.
@@ -571,11 +571,6 @@ impl Engine<'_> {
     // Convert index to flag.
     let selector_flag = 1 << (selector - 1);
     if value != 0 && value != selector_flag {
-      return Ok(());
-    }
-    // If preserving linear metrics, prevent modification of the backward
-    // compatibility flag.
-    if selector == 3 && self.graphics.target.preserve_linear_metrics() {
       return Ok(());
     }
     match (self.program.initial, selector) {

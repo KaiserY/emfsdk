@@ -12,8 +12,12 @@ keywords.workspace = true
 categories.workspace = true
 readme.workspace = true
 
+[package.metadata.docs.rs]
+all-features = true
+
 [dependencies]
 bitflags = { workspace = true }
+codepage = { workspace = true }
 emfsdk-derive = { workspace = true }
 encoding_rs = { workspace = true }
 fontique = { workspace = true, optional = true }

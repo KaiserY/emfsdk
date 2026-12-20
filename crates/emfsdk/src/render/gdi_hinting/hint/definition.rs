@@ -1,9 +1,9 @@
-// Adapted from skrifa 0.46.2; see render/gdi_hinting/{LICENSE-MIT,README.md}.
+// Adapted from Fontations (Skrifa). See render/gdi_hinting/{LICENSE-MIT,README.md}.
 //! Management of function and instruction definitions.
 
 use core::ops::Range;
 
-use super::{error::HintErrorKind, program::Program};
+use super::{HintErrorKind, program::Program};
 
 /// Code range and properties for a function or instruction definition.
 // Note: this type is designed to support allocation from user memory

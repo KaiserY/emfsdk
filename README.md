@@ -3,8 +3,8 @@
 [![crates.io](https://img.shields.io/crates/v/emfsdk.svg)](https://crates.io/crates/emfsdk)
 [![docs.rs](https://docs.rs/emfsdk/badge.svg)](https://docs.rs/emfsdk)
 
-`emfsdk` is a pure-Rust library for reading, editing, and writing EMF, EMF+,
-and WMF metafiles. Known records are typed; unknown records, extensions,
+`emfsdk` is a pure-Rust library for reading, editing, writing, and rendering
+EMF, EMF+, and WMF metafiles. Known records are typed. Unknown records, extensions,
 padding, strings, and opaque payloads retain the bytes needed for round trips.
 
 ## Usage
@@ -57,17 +57,38 @@ must conform to the Microsoft specifications. Unknown record types remain an
 explicit raw fallback; malformed known records are not silently accepted as
 typed data.
 
-## Features
+## Rendering
 
-- Default: parsing and writing only
-- `render`: raster rendering with `fontique`, `image`, `skrifa`, and `tiny-skia`
+Parsing and writing work with the default features. Enable `render` for
+raster previews, vector scenes, text runs, and bitmap layers.
 
 ```bash
 cargo add emfsdk --features render
 ```
 
-The crate uses Rust 2024. The minimum supported Rust version is 1.88. The optional
-`render` feature requires Rust 1.89 for Vello CPU.
+```rust,no_run
+use emfsdk::render::decode_metafile_as_raster;
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let input = std::fs::read("input.wmf")?;
+    if let Some(image) = decode_metafile_as_raster(&input, None)? {
+        let path = match image.content_type {
+            "image/jpeg" => "preview.jpg",
+            "image/png" => "preview.png",
+            _ => return Ok(()),
+        };
+        std::fs::write(path, image.data)?;
+    }
+    Ok(())
+}
+```
+
+Vello CPU rasterizes paths. Fontique and Skrifa handle font selection and
+outlines. A metafile containing a single image may return the original PNG
+or JPEG bytes. Use `extract_metafile_vector_scene` or
+`extract_metafile_text_runs` to inspect supported drawing operations.
+
+The crate uses Rust 2024 and requires Rust 1.96 or later.
 
 ## Specifications and testing
 
@@ -83,11 +104,13 @@ counted, not skipped.
 
 ## Status
 
-The crate is pre-1.0 and its API may still change. The optional renderer targets
-portable previews, not pixel-identical Windows GDI/GDI+ output.
+The crate is pre-1.0 and its API may still change. Rendered previews can
+differ from Windows GDI/GDI+ output, especially when fonts are missing.
 
-See [CHANGELOG.md](./CHANGELOG.md) for release notes.
+See the [changelog](https://github.com/KaiserY/emfsdk/blob/main/CHANGELOG.md)
+for release notes.
 
 ## License
 
-MIT OR Apache-2.0
+MIT OR Apache-2.0. The adapted TrueType interpreter retains the
+[Fontations MIT license](https://github.com/KaiserY/emfsdk/blob/main/crates/emfsdk/src/render/gdi_hinting/LICENSE-MIT).

@@ -1,4 +1,4 @@
-// Adapted from skrifa 0.46.2; see render/gdi_hinting/{LICENSE-MIT,README.md}.
+// Adapted from Fontations (Skrifa). See render/gdi_hinting/{LICENSE-MIT,README.md}.
 //! Instruction decoding and dispatch.
 
 use skrifa::raw::tables::glyf::bytecode::Opcode;
@@ -37,14 +37,8 @@ impl<'a> Engine<'a> {
         if self.graphics.instruct_control & 2 != 0 {
           self.graphics.reset_retained();
         }
-        // Set backward compatibility mode
-        if self.graphics.target.preserve_linear_metrics() {
-          self.graphics.backward_compatibility = true;
-        } else if self.graphics.target.is_smooth() {
-          self.graphics.backward_compatibility = (self.graphics.instruct_control & 0x4) == 0;
-        } else {
-          self.graphics.backward_compatibility = false;
-        }
+        self.graphics.backward_compatibility =
+          self.graphics.target.cleartype && self.graphics.instruct_control & 0x4 == 0;
       }
     }
   }
@@ -204,8 +198,8 @@ impl<'a> Engine<'a> {
       RUTG => self.op_rutg()?,
       RDTG => self.op_rdtg()?,
       SANGW => self.op_sangw()?,
-      // Unsupported instruction, do nothing
-      AA => {}
+      // Adjust Angle is obsolete but still consumes one operand.
+      AA => self.op_pop()?,
       FLIPPT => self.op_flippt()?,
       FLIPRGON => self.op_fliprgon()?,
       FLIPRGOFF => self.op_fliprgoff()?,
@@ -220,8 +214,9 @@ impl<'a> Engine<'a> {
       SCANTYPE => self.op_scantype()?,
       INSTCTRL => self.op_instctrl()?,
       // UNUSED: 0x8F | 0x90 (ADJUST?)
-      GETVARIATION => self.op_getvariation()?,
-      GETDATA => self.op_getdata()?,
+      // This interpreter only receives static fonts. Both variation opcodes
+      // follow the same instruction-definition lookup as other extensions.
+      GETVARIATION | GETDATA => self.op_unknown(raw_opcode)?,
       _ => {
         // FreeType handles MIRP, MDRP and pushes here.
         // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L7629>

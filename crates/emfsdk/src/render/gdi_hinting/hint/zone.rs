@@ -1,4 +1,4 @@
-// Adapted from skrifa 0.46.2; see render/gdi_hinting/{LICENSE-MIT,README.md}.
+// Adapted from Fontations (Skrifa). See render/gdi_hinting/{LICENSE-MIT,README.md}.
 //! Glyph zones.
 
 use skrifa::raw::{
@@ -7,7 +7,7 @@ use skrifa::raw::{
 };
 
 use super::{
-  error::HintErrorKind,
+  HintErrorKind,
   graphics::{CoordAxis, GraphicsState},
   math,
 };
@@ -428,15 +428,13 @@ impl GraphicsState<'_> {
     // compatibility curfew applies to delta-like instructions in their
     // handlers, not to every subsequent vertical point move. Native GDI
     // executes a post-IUP SCFS[Y] that the inherited FreeType guard drops.
-    let back_compat = self.backward_compatibility;
-    let skip_x = back_compat && !self.target.gdi;
-    let back_compat_and_did_iup =
-      back_compat && !self.target.gdi && self.did_iup_x && self.did_iup_y;
+    let back_compat = self.suppress_x_moves();
+    let back_compat_and_did_iup = back_compat && self.did_iup_x && self.did_iup_y;
     let zone = &mut self.zones[zone as usize];
     let point = zone.point_mut(point_ix)?;
     match self.freedom_axis {
       CoordAxis::X => {
-        if !skip_x {
+        if !back_compat {
           point.x += distance;
         }
         zone.touch(point_ix, CoordAxis::X)?;
@@ -451,14 +449,18 @@ impl GraphicsState<'_> {
         // <https://gitlab.freedesktop.org/freetype/freetype/-/blob/57617782464411201ce7bbc93b086c1b4d7d84a5/src/truetype/ttinterp.c#L1669>
         let fv = self.freedom_vector;
         let distance = distance.to_bits();
+        // A move measured along a horizontal projection vector is
+        // made even in backward compatibility mode. Comic Sans MS
+        // depends on it.
+        let horizontal = self.proj_vector.y == 0;
         if fv.x != 0 {
-          if !skip_x {
+          if !back_compat || horizontal {
             point.x += F26Dot6::from_bits(math::mul_div(distance, fv.x, self.fdotp));
           }
           zone.touch(point_ix, CoordAxis::X)?;
         }
         if fv.y != 0 {
-          if !back_compat_and_did_iup {
+          if !back_compat_and_did_iup || horizontal {
             zone.point_mut(point_ix)?.y +=
               F26Dot6::from_bits(math::mul_div(distance, fv.y, self.fdotp));
           }
@@ -484,7 +486,7 @@ impl GraphicsState<'_> {
   ) -> Result<(), HintErrorKind> {
     // See notes above in move_point() about how this is used.
     let back_compat = self.backward_compatibility;
-    let skip_x = back_compat && !self.target.gdi;
+    let skip_x = self.suppress_x_moves();
     let back_compat_and_did_iup = back_compat && self.did_iup_x && self.did_iup_y;
     let fv = self.freedom_vector;
     let zone = self.zp2_mut();

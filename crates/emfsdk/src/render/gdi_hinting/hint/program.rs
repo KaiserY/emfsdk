@@ -1,28 +1,15 @@
-// Adapted from skrifa 0.46.2; see render/gdi_hinting/{LICENSE-MIT,README.md}.
+// Adapted from Fontations (Skrifa). See render/gdi_hinting/{LICENSE-MIT,README.md}.
 //! TrueType program management.
 
 use skrifa::raw::tables::glyf::bytecode::Decoder;
 
 use super::{
+  HintErrorKind,
   call_stack::{CallRecord, CallStack},
   definition::Definition,
-  error::HintErrorKind,
 };
 
-/// Describes the source for a piece of bytecode.
-#[derive(Copy, Clone, PartialEq, Eq, Default, Debug)]
-#[repr(u8)]
-pub enum Program {
-  /// Program that initializes the function and instruction tables. Stored
-  /// in the `fpgm` table.
-  #[default]
-  Font = 0,
-  /// Program that initializes CVT and storage based on font size and other
-  /// parameters. Stored in the `prep` table.
-  ControlValue = 1,
-  /// Glyph specified program. Stored per-glyph in the `glyf` table.
-  Glyph = 2,
-}
+pub(super) use skrifa::raw::tables::glyf::bytecode::Program;
 
 /// State for managing active programs and decoding instructions.
 pub struct ProgramState<'a> {
