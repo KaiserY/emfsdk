@@ -9,6 +9,12 @@ pub(super) enum Segment {
   Pie(EmrArc),
 }
 
+enum ArcSteps {
+  Even,
+  Quadrants,
+  QuarterTurns,
+}
+
 pub(super) struct Ellipse {
   center: [f32; 2],
   radii: [f32; 2],
@@ -41,11 +47,20 @@ impl Ellipse {
   }
 
   pub(super) fn path(
-    &self,
+    mut self,
     segment: &Segment,
     direction: EmrArcDirection,
     map: impl Fn(f32, f32) -> Option<tiny_skia_path::Point>,
   ) -> Option<tiny_skia_path::Path> {
+    // A classic pie uses one logical ellipse for its two rays and
+    // the cubics between them. Even extents lose their last pixel.
+    let pie = matches!(segment, Segment::Pie(_));
+    if pie {
+      for (c, r) in self.center.iter_mut().zip(&mut self.radii) {
+        *r = r.ceil() - 0.5;
+        *c = c.ceil() - 0.5;
+      }
+    }
     let sign = if direction == EmrArcDirection::Clockwise {
       1.0
     } else {
@@ -61,33 +76,84 @@ impl Ellipse {
     } else {
       (0.0, TAU * sign)
     };
-    // Classic pies are recorded in logical units. Their bounding box
-    // excludes the right and bottom edges, and each quadrant terminates
-    // a separate cubic before the host scales its integer control points.
-    let pie = matches!(segment, Segment::Pie(_));
-    let mut center = self.center;
-    let mut radii = self.radii;
-    if pie {
-      for (c, r) in center.iter_mut().zip(&mut radii) {
-        *r = r.ceil() - 0.5;
-        *c = c.ceil() - 0.5;
+    let steps = if pie {
+      ArcSteps::Quadrants
+    } else {
+      ArcSteps::Even
+    };
+    // The recording stores each control point on the logical grid
+    // before the picture transform, including the two radii.
+    let project = |x: f32, y: f32| {
+      if pie {
+        map(x.floor(), y.floor())
+      } else {
+        map(x, y)
       }
+    };
+    let mut builder = self.arc(start, sweep, steps, project)?;
+    if pie {
+      let center = project(self.center[0], self.center[1])?;
+      builder.line_to(center.x, center.y);
     }
+    if !matches!(segment, Segment::Arc(_)) {
+      builder.close();
+    }
+    builder.finish()
+  }
+
+  pub(super) fn plus_pie(
+    rect: crate::RectF,
+    start: f32,
+    sweep: f32,
+    map: impl Fn(f32, f32) -> Option<tiny_skia_path::Point>,
+  ) -> Option<tiny_skia_path::Path> {
+    let radii = [rect.width * 0.5, rect.height * 0.5];
+    let ellipse = Self {
+      center: [rect.x + radii[0], rect.y + radii[1]],
+      radii,
+    };
+    // GDI+ preserves the fractional center and takes quarter turns
+    // from the first ray, with a shorter final cubic when needed.
+    let mut builder = ellipse.arc(
+      start.to_radians(),
+      sweep.to_radians(),
+      ArcSteps::QuarterTurns,
+      map,
+    )?;
+    builder.close();
+    builder.finish()
+  }
+
+  fn arc(
+    &self,
+    start: f32,
+    sweep: f32,
+    steps: ArcSteps,
+    map: impl Fn(f32, f32) -> Option<tiny_skia_path::Point>,
+  ) -> Option<tiny_skia_path::PathBuilder> {
+    let Self { center, radii } = self;
     let point = |cos: f32, sin: f32| map(center[0] + radii[0] * cos, center[1] + radii[1] * sin);
     let (mut sin, mut cos) = start.sin_cos();
     let begin = point(cos, sin)?;
     let mut builder = tiny_skia_path::PathBuilder::new();
-    builder.move_to(begin.x, begin.y);
-    let steps = (sweep.abs() / FRAC_PI_2).ceil().max(1.0);
+    if matches!(steps, ArcSteps::QuarterTurns) {
+      let origin = map(center[0], center[1])?;
+      builder.move_to(origin.x, origin.y);
+      builder.line_to(begin.x, begin.y);
+    } else {
+      builder.move_to(begin.x, begin.y);
+    }
+    let sign = sweep.signum();
+    let count = (sweep.abs() / FRAC_PI_2).ceil().max(1.0);
     let mut angle = start;
     let finish = start + sweep;
     let quadrant = (start * sign / FRAC_PI_2).floor();
     // A full turn starting inside a quadrant spans at most five pieces.
     for index in 1..=5 {
-      let mut next = if pie {
-        (quadrant + index as f32) * FRAC_PI_2 * sign
-      } else {
-        start + index as f32 * sweep / steps
+      let mut next = match steps {
+        ArcSteps::Even => start + index as f32 * sweep / count,
+        ArcSteps::Quadrants => (quadrant + index as f32) * FRAC_PI_2 * sign,
+        ArcSteps::QuarterTurns => start + index as f32 * FRAC_PI_2 * sign,
       };
       let last = sign * (finish - next) <= f32::EPSILON;
       if last {
@@ -105,14 +171,7 @@ impl Ellipse {
       angle = next;
       (sin, cos) = (end_sin, end_cos);
     }
-    if pie {
-      let center = map(center[0].floor(), center[1].floor())?;
-      builder.line_to(center.x, center.y);
-    }
-    if !matches!(segment, Segment::Arc(_)) {
-      builder.close();
-    }
-    builder.finish()
+    Some(builder)
   }
 }
 
@@ -151,7 +210,7 @@ mod tests {
     else {
       panic!("expected two arcs and a radius")
     };
-    assert_eq!(right, Point::from_xy(99.0, 49.5));
+    assert_eq!(right, Point::from_xy(99.0, 49.0));
     assert_eq!(center, Point::from_xy(49.0, 49.0));
   }
 }

@@ -25,7 +25,7 @@ pub(super) enum ShiftMode {
 impl GraphicsState<'_> {
   pub fn getinfo(&self, selector: i32) -> i32 {
     let target = self.target;
-    // Both passes report version 42 and integer origins on static fonts.
+    // Classic GDI and DirectWrite report version 42 on static fonts.
     let mut result = if selector & 1 != 0 { 42 } else { 0 };
     if selector & (1 << 1) != 0 && target.is_rotated() {
       result |= 1 << 8;
@@ -39,6 +39,11 @@ impl GraphicsState<'_> {
       }
       if selector & (1 << 7) != 0 && target.compatible_widths {
         result |= 1 << 14;
+      }
+      // Natural symmetric grayscale advertises both fractional
+      // positioning and grayscale smoothing (DirectWrite mode 7).
+      if target.grayscale {
+        result |= (selector & ((1 << 10) | (1 << 12))) << 7;
       }
       if selector & (1 << 11) != 0 && target.symmetric {
         result |= 1 << 18;

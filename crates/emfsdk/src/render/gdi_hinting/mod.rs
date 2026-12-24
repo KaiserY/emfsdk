@@ -48,6 +48,7 @@ impl FontOrientation {
 struct Target {
   orientation: FontOrientation,
   cleartype: bool,
+  grayscale: bool,
   symmetric: bool,
   compatible_widths: bool,
 }
@@ -153,6 +154,92 @@ impl GdiNaturalMetrics {
   }
 }
 
+/// A TrueType control point after grid fitting and before outline expansion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdiOutlinePoint {
+  /// Horizontal position in 1/64 pixel units, relative to the glyph origin.
+  pub x: i32,
+  /// Vertical position in 1/64 pixel units, positive above the baseline.
+  pub y: i32,
+  pub on_curve: bool,
+  pub end_of_contour: bool,
+}
+
+/// Static TrueType control points on a Windows device grid.
+///
+/// Unlike a path, the output retains the original control points. This lets
+/// a consumer apply synthesized weight before inserting implicit midpoints.
+pub struct GdiOutlineScaler {
+  data: Arc<dyn AsRef<[u8]> + Send + Sync>,
+  face_index: u32,
+  hinting: GdiHinting,
+}
+
+impl GdiOutlineScaler {
+  /// Use the GDI monochrome grid, e.g. before synthesizing bold outlines.
+  pub fn monochrome(
+    data: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    face_index: u32,
+    ppem: u16,
+  ) -> Option<Self> {
+    Self::new(data, face_index, f32::from(ppem), Target::default())
+  }
+
+  /// Use symmetric smoothing with natural widths and fractional horizontal placement.
+  pub fn natural_symmetric(
+    data: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    face_index: u32,
+    ppem: f32,
+  ) -> Option<Self> {
+    Self::new(
+      data,
+      face_index,
+      ppem,
+      Target {
+        cleartype: true,
+        symmetric: true,
+        grayscale: true,
+        ..Target::default()
+      },
+    )
+  }
+
+  fn new(
+    data: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    face_index: u32,
+    ppem: f32,
+    target: Target,
+  ) -> Option<Self> {
+    let font = FontRef::from_index(data.as_ref().as_ref(), face_index).ok()?;
+    let hinting = GdiHinting::with_target(&font, ppem, target)?;
+    Some(Self {
+      data,
+      face_index,
+      hinting,
+    })
+  }
+
+  /// Returns no outline for unsupported composites or a failed glyph program.
+  pub fn glyph_points(
+    &self,
+    glyph_id: u32,
+  ) -> Option<impl ExactSizeIterator<Item = GdiOutlinePoint> + use<>> {
+    let font = FontRef::from_index(self.data.as_ref().as_ref(), self.face_index).ok()?;
+    let glyph = self
+      .hinting
+      .hint_natural_composite(&font, GlyphId::new(glyph_id), 0)?;
+    let mut ends = glyph.contours.into_iter().peekable();
+    Some(glyph.points.into_iter().zip(glyph.flags).enumerate().map(
+      move |(index, (point, flags))| GdiOutlinePoint {
+        x: point.x.to_bits().saturating_sub(glyph.shift.to_bits()),
+        y: point.y.to_bits(),
+        on_curve: flags.is_on_curve(),
+        end_of_contour: ends.next_if(|end| usize::from(*end) == index).is_some(),
+      },
+    ))
+  }
+}
+
 struct HintedGlyph {
   points: Vec<Point<F26Dot6>>,
   flags: Vec<PointFlags>,
@@ -166,8 +253,24 @@ pub(super) struct GdiHinting {
   monochrome: Option<hint::HintInstance>,
   ppem: f32,
   scale: Fixed,
+  native_point_scaling: bool,
   bold_design_units: i32,
 }
+// A gasp range can disable grid fitting without changing how the font
+// realizes its physical em. Apply head bit 3 before either outline path.
+pub(super) fn outline_ppem(flags: skrifa::raw::tables::head::Flags, ppem: f32) -> f32 {
+  if flags.contains(skrifa::raw::tables::head::Flags::FORCE_INTEGER_PPEM) {
+    F26Dot6::from_f64(f64::from(ppem)).round().to_f32()
+  } else {
+    ppem
+  }
+}
+
+fn scale_outline_point(value: i32, scale: Fixed) -> F26Dot6 {
+  let product = i64::from(value) * i64::from(scale.to_bits());
+  F26Dot6::from_bits(((product + 0x8000) >> 16) as i32)
+}
+
 impl GdiHinting {
   pub(super) fn new(
     font: &FontRef<'_>,
@@ -176,6 +279,20 @@ impl GdiHinting {
     compatible_widths: bool,
     orientation: FontOrientation,
   ) -> Option<Self> {
+    Self::with_target(
+      font,
+      ppem,
+      Target {
+        orientation,
+        cleartype: true,
+        grayscale: false,
+        symmetric,
+        compatible_widths: compatible_widths && orientation == FontOrientation::Horizontal,
+      },
+    )
+  }
+
+  fn with_target(font: &FontRef<'_>, ppem: f32, target: Target) -> Option<Self> {
     if !ppem.is_finite() || ppem <= 0.0 || ppem > u16::MAX as f32 {
       return None;
     }
@@ -185,27 +302,14 @@ impl GdiHinting {
     if upem == 0 {
       return None;
     }
-    let ppem = if head
-      .flags()
-      .contains(skrifa::raw::tables::head::Flags::FORCE_INTEGER_PPEM)
-    {
-      F26Dot6::from_f64(f64::from(ppem)).round().to_f32()
-    } else {
-      ppem
-    };
+    let ppem = outline_ppem(head.flags(), ppem);
     let scale = Fixed::from_bits((ppem * 64.0) as i32) / Fixed::from_bits(i32::from(upem));
     let rounded_ppem = ((scale * Fixed::from_bits(i32::from(upem))).to_bits() + 32) >> 6;
-    let compatible_widths = compatible_widths && orientation == FontOrientation::Horizontal;
     let configure =
       |target| hint::HintInstance::new(&outlines, scale.to_bits(), rounded_ppem, target);
-    let instance = configure(Target {
-      orientation,
-      cleartype: true,
-      symmetric,
-      compatible_widths,
-    })
-    .ok()?;
-    let monochrome = compatible_widths
+    let instance = configure(target).ok()?;
+    let monochrome = target
+      .compatible_widths
       .then(|| configure(Target::default()))
       .transpose()
       .ok()?;
@@ -214,6 +318,7 @@ impl GdiHinting {
       monochrome,
       ppem,
       scale,
+      native_point_scaling: !target.cleartype || target.grayscale,
       bold_design_units: i32::from(upem / 50),
     })
   }
@@ -338,6 +443,14 @@ impl GdiHinting {
     let count = scaled.len();
     scaled.extend_from_slice(&phantom);
     flags.resize(scaled.len(), PointFlags::default());
+    if self.native_point_scaling {
+      // The Windows outline scaler rounds signed half ties toward +infinity.
+      // A one-unit difference at a negative half pixel can move an entire
+      // contour after MDAP and IUP (SimSun at 251, Times Bold at 48 ppem).
+      for (dst, src) in scaled.iter_mut().zip(&unscaled) {
+        *dst = src.map(|v| scale_outline_point(v, self.scale));
+      }
+    }
     let mut scratch = hint::Scratch::default();
     let mut input = hint::HintOutline {
       glyph_id: id,
@@ -394,6 +507,54 @@ impl GdiHinting {
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn natural_symmetric_reports_grayscale_and_fractional_origins() {
+    let data = Arc::new(include_bytes!("../testdata/cleartype-getinfo.ttf").to_vec());
+    let scaler = GdiOutlineScaler::natural_symmetric(data.clone(), 0, 64.).unwrap();
+    let font = FontRef::new(data.as_ref()).unwrap();
+    // DirectWrite grayscale mode 7, selectors 64 through 4096.
+    for (index, enabled) in [true, false, false, false, true, true, true]
+      .into_iter()
+      .enumerate()
+    {
+      let id = font
+        .charmap()
+        .map(char::from(33 + 6 + index as u8))
+        .unwrap();
+      let points = scaler.glyph_points(id.to_u32()).unwrap();
+      let top = points.map(|p| p.y).max().unwrap();
+      assert_eq!(
+        top,
+        if enabled { 7 * 64 } else { 5 * 64 },
+        "selector {}",
+        64 << index
+      );
+    }
+  }
+
+  #[test]
+  fn outline_scaling_keeps_native_negative_half_ties() {
+    let scale = Fixed::from_bits(251 * 64) / Fixed::from_bits(256);
+    assert_eq!(scale_outline_point(-26, scale).to_bits(), -1631);
+    assert_eq!(scale_outline_point(26, scale).to_bits(), 1632);
+    let scale = Fixed::from_bits(48 * 64) / Fixed::from_bits(2048);
+    assert_eq!(scale_outline_point(-3, scale).to_bits(), -4);
+  }
+
+  #[test]
+  fn unhinted_symmetric_text_keeps_the_physical_em_policy() {
+    use skrifa::raw::tables::head::Flags;
+    // Native ExtTextOut on identical outlines at 4px high with gasp 0xA.
+    // Only the force-integer font groups the fractional X sizes at 23/24.
+    for width in [23.0_f32, 23.125, 23.25, 23.375, 23.5, 23.625, 23.75, 24.0] {
+      assert_eq!(outline_ppem(Flags::empty(), width), width);
+      assert_eq!(
+        outline_ppem(Flags::FORCE_INTEGER_PPEM, width),
+        width.round()
+      );
+    }
+  }
 
   #[test]
   fn gdi_orientation_uses_the_transformed_em_for_near_axis_angles() {

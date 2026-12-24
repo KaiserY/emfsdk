@@ -11,7 +11,7 @@ use crate::emf::{
 };
 use crate::emfplus::{EmfPlusRecordData, EmfPlusRecordType, EmfPlusUnitType};
 use crate::types::{ColorRef, PointL, RectL};
-use crate::wmf::{WmfBrushStyle, WmfTernaryRasterOperationCode};
+use crate::wmf::{WmfBrushStyle, WmfTernaryRasterOperationCode, WmfTextAlignmentModeFlags};
 
 #[derive(Clone, Copy)]
 enum Object {
@@ -28,11 +28,22 @@ struct Pen {
   color: ColorRef,
 }
 
+// Ordered EMF replay interprets paths and text separately. MoveToEx gives
+// both interpreters the same origin. Only the writer of a relative record
+// knows the new position until the next explicit move or DC restore.
+#[derive(Clone, Copy)]
+enum CurrentPosition {
+  Shared(PointL),
+  Graphics,
+  Text,
+}
+
 #[derive(Clone, Copy)]
 struct Dc {
   brush: Option<ColorRef>,
   pen: Option<Pen>,
-  current: PointL,
+  current: CurrentPosition,
+  update_cp: bool,
   opaque: bool,
   background: ColorRef,
   text_color: ColorRef,
@@ -54,7 +65,8 @@ impl Default for Dc {
         word_cosmetic: false,
         color: color(0),
       }),
-      current: PointL { x: 0, y: 0 },
+      current: CurrentPosition::Shared(PointL { x: 0, y: 0 }),
+      update_cp: false,
       opaque: true,
       background: color(0x00ff_ffff),
       text_color: color(0),
@@ -400,10 +412,18 @@ fn analyze(
       }
       // The extractor consumes ordinary horizontal/vertical alignment.
       // Record ink bounds already include that displacement and escapement.
-      // Keep current-position, RTL and unknown modes outside this layer.
-      EmfRecordData::SetTextAlign(value)
-        if matches!(value.text_alignment_mode & !0x18, 0 | 2 | 6)
-          && matches!(value.text_alignment_mode & 0x18, 0 | 8 | 24) => {}
+      EmfRecordData::SetTextAlign(value) => {
+        let flags = value.text_alignment_flags();
+        dc.update_cp = flags.contains(WmfTextAlignmentModeFlags::UPDATE_CP);
+        let alignment =
+          value.text_alignment_mode & !u32::from(WmfTextAlignmentModeFlags::UPDATE_CP.bits());
+        if (dc.update_cp && powerpoint_clips.is_none())
+          || !matches!(alignment & !0x18, 0 | 2 | 6)
+          || !matches!(alignment & 0x18, 0 | 8 | 24)
+        {
+          return Some(false);
+        }
+      }
       EmfRecordData::SetBkMode(value) => dc.opaque = value.background_mode == 2,
       EmfRecordData::SetBkColor(value) => dc.background = value.color,
       EmfRecordData::SaveDc if powerpoint_clips.is_some() && dc.clip.is_some() => {
@@ -526,20 +546,28 @@ fn analyze(
       EmfRecordData::DeleteObject(value) => {
         objects.remove(&value.object_index);
       }
-      EmfRecordData::MoveToEx(value) => dc.current = value.point,
+      EmfRecordData::MoveToEx(value) => dc.current = CurrentPosition::Shared(value.point),
+      EmfRecordData::LineTo(_)
+      | EmfRecordData::CloseFigure
+      | EmfRecordData::PolylineTo(_)
+      | EmfRecordData::PolylineTo16(_)
+      | EmfRecordData::PolyBezierTo(_)
+      | EmfRecordData::PolyBezierTo16(_)
+        if powerpoint_clips.is_some() =>
+      {
+        if matches!(dc.current, CurrentPosition::Text) {
+          return Some(false);
+        }
+        dc.current = CurrentPosition::Graphics;
+      }
       // The ordered vector interpreter validates each of these paints.
       // Their ink cannot cross a text record when playback order is retained.
       EmfRecordData::BeginPath
       | EmfRecordData::EndPath
       | EmfRecordData::AbortPath
-      | EmfRecordData::CloseFigure
       | EmfRecordData::SelectClipPath(_)
       | EmfRecordData::FillPath(_)
       | EmfRecordData::StrokePath(_)
-      | EmfRecordData::PolylineTo(_)
-      | EmfRecordData::PolylineTo16(_)
-      | EmfRecordData::PolyBezierTo(_)
-      | EmfRecordData::PolyBezierTo16(_)
         if powerpoint_clips.is_some() =>
       {
         continue;
@@ -563,7 +591,10 @@ fn analyze(
       EmfRecordData::LineTo(value) => {
         if let Some(pen) = dc.pen {
           let margin = dc.pen_margin(pen);
-          let a = dc.point(dc.current);
+          let CurrentPosition::Shared(start) = dc.current else {
+            return Some(false);
+          };
+          let a = dc.point(start);
           let b = dc.point(value.point);
           let bounds = if let Some(width) = word_minimum.filter(|_| pen.word_cosmetic) {
             // Word's extended cosmetic pen is a flat .14pt stroke (native
@@ -597,7 +628,7 @@ fn analyze(
           };
           painted.push((bounds, word_minimum.map(|_| pen.color)));
         }
-        dc.current = value.point;
+        dc.current = CurrentPosition::Shared(value.point);
       }
       EmfRecordData::Rectangle(value) => {
         let b = dc.rectangle(value.bounds);
@@ -647,6 +678,14 @@ fn analyze(
         }
         // With no string or output flags, ExtTextOut paints no ink or background.
         let text = value.text.text.as_str().ok()?;
+        if dc.update_cp && !text.is_empty() {
+          // Whitespace-only runs are skipped by the text extractor, so
+          // their Dx cannot be carried into a following relative origin.
+          if text.trim().is_empty() || matches!(dc.current, CurrentPosition::Graphics) {
+            return Some(false);
+          }
+          dc.current = CurrentPosition::Text;
+        }
         // MS-EMF 2.1.11. Digit substitution flags have no effect on
         // runs without numbers. Word sets ETO_NUMERICSLATIN on Symbol
         // bullets in otherwise ordinary clipped text.

@@ -1,5 +1,9 @@
 //! Ordered EMF+ paths and bitmap layers used by Office OLE previews.
 
+mod path;
+
+use super::MetafileCurveStroke;
+use crate::emfplus::EmfPlusCustomLineCapObject;
 use std::collections::HashMap;
 
 use crate::emfplus::{
@@ -7,21 +11,26 @@ use crate::emfplus::{
   EmfPlusImageData, EmfPlusImageDataType, EmfPlusLineCapType, EmfPlusLineJoinType,
   EmfPlusLineStyle, EmfPlusObjectAssembler, EmfPlusObjectData, EmfPlusPathObject,
   EmfPlusPathPointType, EmfPlusPathPointTypeFlags, EmfPlusPenDataFlags, EmfPlusPointData,
-  EmfPlusRecord, EmfPlusRecordData, EmfPlusRecordFlags, EmfPlusRect, EmfPlusRegionNodeData,
-  EmfPlusUnitType,
+  EmfPlusRecord, EmfPlusRecordData, EmfPlusRecordFlags, EmfPlusRegionNodeData, EmfPlusUnitType,
 };
 use crate::types::{EmfPlusArgb, RectF};
 
 use super::super::{
   EmfPlaybackGeometry, EmfTransform, RenderOptions,
   bitmap_picture::{emf_plus_bitmap_picture, emf_plus_image_destination, half_pixel_sampling},
-  embedded_placeable_wmf_bytes, expanded_path_point_types, multiply_emf_plus_transform,
-  xform_to_transform,
+  embedded_placeable_wmf_bytes, emf_plus_pie_parameters, emf_plus_rect, expanded_path_point_types,
+  multiply_emf_plus_transform, xform_to_transform,
 };
 use super::{
   EmbeddedWmf, MetafileVectorDraw, MetafileVectorFill, MetafileVectorFillRule,
   MetafileVectorLineCap, MetafileVectorPoint, VectorEmfPlusControl,
 };
+
+struct Pen {
+  stroke: MetafileCurveStroke,
+  caps: [MetafileVectorLineCap; 2],
+  custom: [Option<EmfPlusCustomLineCapObject>; 2],
+}
 
 #[derive(Clone, Copy)]
 struct Graphics {
@@ -169,15 +178,12 @@ impl Replay {
         EmfPlusRecordData::FillRects(value) => {
           let color = self.brush_color(value.brush)?;
           for rect in value.rects {
-            let (x, y, width, height) = match rect {
-              EmfPlusRect::Float(rect) => (rect.x, rect.y, rect.width, rect.height),
-              EmfPlusRect::Compressed(rect) => (
-                rect.x.into(),
-                rect.y.into(),
-                rect.width.into(),
-                rect.height.into(),
-              ),
-            };
+            let RectF {
+              x,
+              y,
+              width,
+              height,
+            } = emf_plus_rect(rect);
             if width <= 0.0 || height <= 0.0 {
               return None;
             }
@@ -198,9 +204,27 @@ impl Replay {
             });
           }
         }
+        EmfPlusRecordData::FillPie(value) => {
+          let (rect, start, sweep) = emf_plus_pie_parameters(&value)?;
+          if sweep == 0.0 {
+            continue;
+          }
+          let color = self.brush_color(value.brush)?;
+          let path = super::ellipse::Ellipse::plus_pie(rect, start, sweep, |x, y| {
+            let point = self.map([x, y])?;
+            Some(tiny_skia_path::Point::from_xy(point.x, point.y))
+          })?;
+          operations.push(MetafileVectorDraw::Curve {
+            path,
+            fill: Some(color),
+            stroke: None,
+            fill_rule: MetafileVectorFillRule::Alternate,
+            clip: self.graphics.clip,
+          });
+        }
         EmfPlusRecordData::DrawLines(value) => {
           let points = self.points(line_points(&value.points)?)?;
-          operations.push(self.stroke(value.pen_id, vec![points], value.close_shape)?);
+          self.stroke(value.pen_id, vec![points], value.close_shape, operations)?;
         }
         EmfPlusRecordData::DrawPath(value) => {
           let EmfPlusObjectData::Path(path) = self.objects.get(&value.object_id)? else {
@@ -208,7 +232,31 @@ impl Replay {
           };
           let mut open = Vec::new();
           let mut closed = Vec::new();
-          for (points, is_closed) in self.line_subpaths(path)? {
+          let Some(lines) = self.line_subpaths(path) else {
+            let pen = self.pen(value.pen_id, true)?;
+            let path = path::path(path, |p| self.map(p))?;
+            if pen.caps[0] != pen.caps[1] {
+              return None;
+            }
+            let (path, fill, stroke) = match pen.caps[0] {
+              MetafileVectorLineCap::Flat => (path, None, Some(pen.stroke)),
+              MetafileVectorLineCap::Round => (
+                path::round_stroke(path, pen.stroke.width)?,
+                Some(pen.stroke.color),
+                None,
+              ),
+              MetafileVectorLineCap::Square => return None,
+            };
+            operations.push(MetafileVectorDraw::Curve {
+              path,
+              fill,
+              stroke,
+              fill_rule: MetafileVectorFillRule::Winding,
+              clip: self.graphics.clip,
+            });
+            continue;
+          };
+          for (points, is_closed) in lines {
             if is_closed {
               closed.push(points);
             } else {
@@ -216,21 +264,16 @@ impl Replay {
             }
           }
           if !open.is_empty() {
-            operations.push(self.stroke(value.pen_id, open, false)?);
+            self.stroke(value.pen_id, open, false, operations)?;
           }
           if !closed.is_empty() {
-            operations.push(self.stroke(value.pen_id, closed, true)?);
+            self.stroke(value.pen_id, closed, true, operations)?;
           }
         }
         EmfPlusRecordData::FillPath(value) => {
           let EmfPlusObjectData::Path(path) = self.objects.get(&value.object_id)? else {
             return None;
           };
-          let subpaths = self
-            .line_subpaths(path)?
-            .into_iter()
-            .map(|(points, _)| points)
-            .collect();
           // PowerPoint records the fill mode in the path object's flag word.
           let fill_rule =
             if path.path_point_flags & u32::from(EmfPlusRecordFlags::WINDING_FILL.bits()) != 0 {
@@ -238,14 +281,25 @@ impl Replay {
             } else {
               MetafileVectorFillRule::Alternate
             };
-          operations.push(MetafileVectorDraw::Fill {
-            fill: MetafileVectorFill {
-              subpaths,
-              color: self.brush_color(value.brush)?,
+          let color = self.brush_color(value.brush)?;
+          operations.push(if let Some(lines) = self.line_subpaths(path) {
+            MetafileVectorDraw::Fill {
+              fill: MetafileVectorFill {
+                subpaths: lines.into_iter().map(|(points, _)| points).collect(),
+                color,
+                fill_rule,
+              },
+              clip: self.graphics.clip,
+              excluded_clip: None,
+            }
+          } else {
+            MetafileVectorDraw::Curve {
+              path: path::path(path, |p| self.map(p))?,
+              fill: Some(color),
+              stroke: None,
               fill_rule,
-            },
-            clip: self.graphics.clip,
-            excluded_clip: None,
+              clip: self.graphics.clip,
+            }
           });
         }
         EmfPlusRecordData::DrawImagePoints(value) if !self.options.suppress_bitmap_layers => {
@@ -405,9 +459,80 @@ impl Replay {
   fn stroke(
     &self,
     id: u8,
-    subpaths: Vec<Vec<MetafileVectorPoint>>,
+    mut subpaths: Vec<Vec<MetafileVectorPoint>>,
     closed: bool,
-  ) -> Option<MetafileVectorDraw> {
+    operations: &mut Vec<MetafileVectorDraw>,
+  ) -> Option<()> {
+    if subpaths
+      .iter()
+      .any(|path| path.len() < if closed { 3 } else { 2 })
+    {
+      return None;
+    }
+    let pen = self.pen(id, closed || subpaths.iter().any(|path| path.len() > 2))?;
+    let MetafileCurveStroke { color, width } = pen.stroke;
+    let mut outlines = Vec::new();
+    let mut line_cap = pen.caps[0];
+    if pen.custom.iter().any(Option::is_some) {
+      let [segment] = subpaths.as_mut_slice() else {
+        return None;
+      };
+      let [a, b] = segment.as_mut_slice() else {
+        return None;
+      };
+      // The two caps may have different shapes and insets. Project
+      // both from the untrimmed segment and reject overlapping insets.
+      let (start, end) = (*a, *b);
+      for ((tip, other), cap) in [(&mut *a, end), (&mut *b, start)]
+        .into_iter()
+        .zip(&pen.custom)
+      {
+        if let Some(cap) = cap {
+          outlines.push(path::custom_cap(cap, tip, other, width)?);
+        }
+      }
+      if (b.x - a.x) * (end.x - start.x) + (b.y - a.y) * (end.y - start.y) <= 0. {
+        return None;
+      }
+      // PDF applies one cap to both ends. A custom cap may have
+      // a round base where the opposite end of the shaft is flat.
+      if pen.caps[0] != pen.caps[1] {
+        use MetafileVectorLineCap::{Flat, Round};
+        let tip = match pen.caps {
+          [Round, Flat] => a,
+          [Flat, Round] => b,
+          _ => return None,
+        };
+        line_cap = Flat;
+        outlines.push(path::round_base(*tip, width)?);
+      }
+    } else if pen.caps[0] != pen.caps[1] {
+      return None;
+    }
+    operations.push(MetafileVectorDraw::Stroke {
+      subpaths,
+      color,
+      width,
+      line_cap,
+      dotted: false,
+      closed,
+      interior_clip: None,
+      clip: self.graphics.clip,
+      excluded_clip: None,
+    });
+    for path in outlines {
+      operations.push(MetafileVectorDraw::Curve {
+        path,
+        fill: Some(color),
+        stroke: None,
+        fill_rule: MetafileVectorFillRule::Winding,
+        clip: self.graphics.clip,
+      });
+    }
+    Some(())
+  }
+
+  fn pen(&self, id: u8, needs_join: bool) -> Option<Pen> {
     let EmfPlusObjectData::Pen(pen) = self.objects.get(&id)? else {
       return None;
     };
@@ -416,9 +541,15 @@ impl Replay {
     let supported = EmfPlusPenDataFlags::START_CAP
       | EmfPlusPenDataFlags::END_CAP
       | EmfPlusPenDataFlags::JOIN
+      // Neither the miter limit nor the dash cap changes a solid
+      // stroke with round joins (or one with no joins).
+      | EmfPlusPenDataFlags::MITER_LIMIT
+      | EmfPlusPenDataFlags::DASHED_LINE_CAP
       | EmfPlusPenDataFlags::LINE_STYLE
       | EmfPlusPenDataFlags::DASHED_LINE_OFFSET
-      | EmfPlusPenDataFlags::COMPOUND_LINE;
+      | EmfPlusPenDataFlags::COMPOUND_LINE
+      | EmfPlusPenDataFlags::CUSTOM_START_CAP
+      | EmfPlusPenDataFlags::CUSTOM_END_CAP;
     let optional = &pen.optional_data;
     if !(pen.flags() - supported).is_empty()
       || pen.pen_unit_kind() != Some(EmfPlusUnitType::World)
@@ -430,24 +561,47 @@ impl Replay {
         .compound_line_data
         .as_ref()
         .is_some_and(|bands| bands.compound_line_data != [0.0, 1.0])
-      || (closed || subpaths.iter().any(|path| path.len() > 2))
-        && optional.join_kind() != Some(EmfPlusLineJoinType::Round)
-      || subpaths
-        .iter()
-        .any(|path| path.len() < if closed { 3 } else { 2 })
+      || needs_join && optional.join_kind() != Some(EmfPlusLineJoinType::Round)
     {
       return None;
     }
-    let cap = |raw, kind| match (raw, kind) {
-      (None, _) | (_, Some(EmfPlusLineCapType::Flat)) => Some(MetafileVectorLineCap::Flat),
-      (_, Some(EmfPlusLineCapType::Round)) => Some(MetafileVectorLineCap::Round),
-      (_, Some(EmfPlusLineCapType::Square)) => Some(MetafileVectorLineCap::Square),
-      _ => None,
+    let start = optional
+      .custom_start_cap_data
+      .as_ref()
+      .map(|data| data.parse_custom_start_cap())
+      .transpose()
+      .ok()?;
+    let end = optional
+      .custom_end_cap_data
+      .as_ref()
+      .map(|data| data.parse_custom_end_cap())
+      .transpose()
+      .ok()?;
+    let cap = |raw, kind, object: &Option<EmfPlusCustomLineCapObject>| {
+      let kind = match (raw, kind, object) {
+        (None, _, None) => EmfPlusLineCapType::Flat,
+        (_, Some(EmfPlusLineCapType::Custom), Some(object)) if !needs_join => {
+          let crate::emfplus::EmfPlusCustomLineCapData::Default(data) =
+            object.parse_cap_data().ok()?
+          else {
+            return None;
+          };
+          data.base_cap_kind()?
+        }
+        (_, Some(kind), None) => kind,
+        _ => return None,
+      };
+      Some(match kind {
+        EmfPlusLineCapType::Flat => MetafileVectorLineCap::Flat,
+        EmfPlusLineCapType::Round => MetafileVectorLineCap::Round,
+        EmfPlusLineCapType::Square => MetafileVectorLineCap::Square,
+        _ => return None,
+      })
     };
-    let line_cap = cap(optional.start_cap, optional.start_cap_kind())?;
-    if line_cap != cap(optional.end_cap, optional.end_cap_kind())? {
-      return None;
-    }
+    let caps = [
+      cap(optional.start_cap, optional.start_cap_kind(), &start)?,
+      cap(optional.end_cap, optional.end_cap_kind(), &end)?,
+    ];
     let transform = self.graphics.transform;
     if transform.m12 != 0.0 || transform.m21 != 0.0 {
       return None;
@@ -466,16 +620,13 @@ impl Replay {
     else {
       return None;
     };
-    Some(MetafileVectorDraw::Stroke {
-      subpaths,
-      color: opaque_rgb(brush.solid_color)?,
-      width,
-      line_cap,
-      dotted: false,
-      closed,
-      interior_clip: None,
-      clip: self.graphics.clip,
-      excluded_clip: None,
+    Some(Pen {
+      stroke: MetafileCurveStroke {
+        color: opaque_rgb(brush.solid_color)?,
+        width,
+      },
+      caps,
+      custom: [start, end],
     })
   }
 }
