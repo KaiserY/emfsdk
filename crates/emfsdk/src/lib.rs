@@ -13,7 +13,10 @@ pub mod font;
 pub mod render;
 pub mod string;
 pub mod types;
+mod validation;
 pub mod wmf;
+
+pub use validation::{ValidationError, ValidationErrorKind, ValidationLocation};
 
 pub use emfsdk_derive::{SdkEnum, SdkObject};
 
@@ -89,14 +92,6 @@ pub enum Metafile {
   Wmf(WmfMetafile),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompatibilityDiagnostic {
-  pub format: Format,
-  pub record_index: Option<usize>,
-  pub nested_record_index: Option<usize>,
-  pub message: String,
-}
-
 impl Metafile {
   pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
     match detect_format(bytes) {
@@ -106,10 +101,13 @@ impl Metafile {
     }
   }
 
-  pub fn from_bytes_strict(bytes: &[u8]) -> Result<Self> {
-    let metafile = Self::from_bytes(bytes)?;
-    metafile.validate_strict()?;
-    Ok(metafile)
+  /// Explicitly refresh derived header fields after editing. Ordinary
+  /// writes always preserve the original values, even if they disagree.
+  pub fn refresh_header_metrics(&mut self) -> Result<()> {
+    match self {
+      Self::Emf(value) => value.refresh_header_metrics(),
+      Self::Wmf(value) => value.refresh_header_metrics(),
+    }
   }
 
   pub fn to_bytes(&self) -> Result<Vec<u8>> {
@@ -132,20 +130,6 @@ impl Metafile {
       Self::Wmf(_) => Format::Wmf,
     }
   }
-
-  pub fn validate_strict(&self) -> Result<()> {
-    match self {
-      Self::Emf(value) => validate_emf_strict(value),
-      Self::Wmf(value) => validate_wmf_strict(value),
-    }
-  }
-
-  pub fn compatibility_diagnostics(&self) -> Vec<CompatibilityDiagnostic> {
-    match self {
-      Self::Emf(value) => emf_compatibility_diagnostics(value),
-      Self::Wmf(value) => wmf_compatibility_diagnostics(value),
-    }
-  }
 }
 
 impl SdkWrite for Metafile {
@@ -153,373 +137,6 @@ impl SdkWrite for Metafile {
     match self {
       Self::Emf(value) => SdkWrite::write_to(value, writer),
       Self::Wmf(value) => SdkWrite::write_to(value, writer),
-    }
-  }
-}
-
-fn validate_emf_strict(value: &EmfMetafile) -> Result<()> {
-  for (record_index, record) in value.records.iter().enumerate() {
-    let data = record.parse_data().map_err(|error| {
-      Error::invalid(
-        0,
-        format!(
-          "EMF record {record_index} is nonconforming (type {}): {error}",
-          record.record_type
-        ),
-      )
-    })?;
-    data.validate_strict().map_err(|error| {
-      Error::invalid(
-        0,
-        format!(
-          "EMF record {record_index} is nonconforming (type {}): {error}",
-          record.record_type
-        ),
-      )
-    })?;
-    if let EmfRecordData::Comment(EmrComment::EmfPlus { records, .. }) = &data {
-      for (nested_record_index, record) in records.iter().enumerate() {
-        let data = record.parse_data().map_err(|error| {
-          Error::invalid(
-            0,
-            format!(
-              "EMF+ record {nested_record_index} in EMF record {record_index} is nonconforming: {error}"
-            ),
-          )
-        })?;
-        data.validate_strict().map_err(|error| {
-          Error::invalid(
-            0,
-            format!(
-              "EMF+ record {nested_record_index} in EMF record {record_index} is nonconforming: {error}"
-            ),
-          )
-        })?;
-        let flags = EmfPlusRecordFlags::from_bits_retain(record.flags);
-        let mut rebuilt = EmfPlusRecord::from_data(&data, flags).map_err(|error| {
-          Error::invalid(
-            0,
-            format!(
-              "EMF+ record {nested_record_index} in EMF record {record_index} cannot be rebuilt: {error}"
-            ),
-          )
-        })?;
-        rebuilt.padding = record.padding.clone();
-        if rebuilt != *record {
-          return Err(Error::invalid(
-            0,
-            format!(
-              "EMF+ record {nested_record_index} in EMF record {record_index} differs after typed parse/write"
-            ),
-          ));
-        }
-      }
-    }
-    match data.to_record() {
-      Ok(rebuilt) if rebuilt == *record => {}
-      Ok(_) => {
-        return Err(Error::invalid(
-          0,
-          format!(
-            "EMF record {record_index} differs after typed parse/write (type {})",
-            record.record_type
-          ),
-        ));
-      }
-      Err(error) => {
-        return Err(Error::invalid(
-          0,
-          format!(
-            "EMF record {record_index} cannot be rebuilt (type {}): {error}",
-            record.record_type
-          ),
-        ));
-      }
-    }
-  }
-  value
-    .validate_header_metrics()
-    .map_err(|error| Error::invalid(0, error.to_string()))?;
-  if !value.trailing_data.is_empty() {
-    return Err(Error::invalid(
-      0,
-      format!(
-        "EMF contains {} bytes after EMR_EOF",
-        value.trailing_data.len()
-      ),
-    ));
-  }
-  Ok(())
-}
-
-fn validate_wmf_strict(value: &WmfMetafile) -> Result<()> {
-  if let Some(header) = &value.placeable_header {
-    header
-      .validate()
-      .map_err(|error| Error::invalid(0, error.to_string()))?;
-  }
-  for (record_index, record) in value.records.iter().enumerate() {
-    let data = record.parse_data().map_err(|error| {
-      Error::invalid(
-        0,
-        format!(
-          "WMF record {record_index} is nonconforming (function {}): {error}",
-          record.function
-        ),
-      )
-    })?;
-    data.validate_strict().map_err(|error| {
-      Error::invalid(
-        0,
-        format!(
-          "WMF record {record_index} is nonconforming (function {}): {error}",
-          record.function
-        ),
-      )
-    })?;
-    match data.to_record_with_function(record.function) {
-      Ok(rebuilt) if rebuilt == *record => {}
-      Ok(_) => {
-        return Err(Error::invalid(
-          0,
-          format!(
-            "WMF record {record_index} differs after typed parse/write (function {})",
-            record.function
-          ),
-        ));
-      }
-      Err(error) => {
-        return Err(Error::invalid(
-          0,
-          format!(
-            "WMF record {record_index} cannot be rebuilt (function {}): {error}",
-            record.function
-          ),
-        ));
-      }
-    }
-  }
-  value
-    .validate_header_metrics()
-    .map_err(|error| Error::invalid(0, error.to_string()))?;
-  if !value.trailing_data.is_empty() {
-    return Err(Error::invalid(
-      0,
-      format!(
-        "WMF contains {} bytes after META_EOF",
-        value.trailing_data.len()
-      ),
-    ));
-  }
-  Ok(())
-}
-
-fn emf_compatibility_diagnostics(value: &EmfMetafile) -> Vec<CompatibilityDiagnostic> {
-  let mut diagnostics = Vec::new();
-  for (record_index, record) in value.records.iter().enumerate() {
-    match record.parse_data() {
-      Ok(data) => {
-        if let Err(error) = data.validate_strict() {
-          diagnostics.push(CompatibilityDiagnostic {
-            format: Format::Emf,
-            record_index: Some(record_index),
-            nested_record_index: None,
-            message: format!(
-              "EMF record {record_index} is nonconforming (type {}): {error}",
-              record.record_type
-            ),
-          });
-        }
-        if let EmfRecordData::Comment(EmrComment::EmfPlus { records, .. }) = &data {
-          for (nested_record_index, record) in records.iter().enumerate() {
-            match record.parse_data() {
-              Ok(data) => {
-                if let Err(error) = data.validate_strict() {
-                  diagnostics.push(CompatibilityDiagnostic {
-                    format: Format::Emf,
-                    record_index: Some(record_index),
-                    nested_record_index: Some(nested_record_index),
-                    message: format!(
-                      "EMF+ record {nested_record_index} in EMF record {record_index} is nonconforming: {error}"
-                    ),
-                  });
-                }
-                let flags = EmfPlusRecordFlags::from_bits_retain(record.flags);
-                match EmfPlusRecord::from_data(&data, flags) {
-                  Ok(mut rebuilt) => {
-                    rebuilt.padding = record.padding.clone();
-                    if rebuilt != *record {
-                      diagnostics.push(CompatibilityDiagnostic {
-                        format: Format::Emf,
-                        record_index: Some(record_index),
-                        nested_record_index: Some(nested_record_index),
-                        message: format!(
-                          "EMF+ record {nested_record_index} in EMF record {record_index} differs after typed parse/write"
-                        ),
-                      });
-                    }
-                  }
-                  Err(error) => diagnostics.push(CompatibilityDiagnostic {
-                    format: Format::Emf,
-                    record_index: Some(record_index),
-                    nested_record_index: Some(nested_record_index),
-                    message: format!(
-                      "EMF+ record {nested_record_index} in EMF record {record_index} cannot be rebuilt: {error}"
-                    ),
-                  }),
-                }
-              }
-              Err(error) => diagnostics.push(CompatibilityDiagnostic {
-                format: Format::Emf,
-                record_index: Some(record_index),
-                nested_record_index: Some(nested_record_index),
-                message: format!(
-                  "EMF+ record {nested_record_index} in EMF record {record_index} is nonconforming: {error}"
-                ),
-              }),
-            }
-          }
-        }
-        match data.to_record() {
-          Ok(rebuilt) if rebuilt == *record => {}
-          Ok(_) => diagnostics.push(CompatibilityDiagnostic {
-            format: Format::Emf,
-            record_index: Some(record_index),
-            nested_record_index: None,
-            message: format!(
-              "EMF record {record_index} differs after typed parse/write (type {})",
-              record.record_type
-            ),
-          }),
-          Err(error) => diagnostics.push(CompatibilityDiagnostic {
-            format: Format::Emf,
-            record_index: Some(record_index),
-            nested_record_index: None,
-            message: format!(
-              "EMF record {record_index} cannot be rebuilt (type {}): {error}",
-              record.record_type
-            ),
-          }),
-        }
-      }
-      Err(error) => diagnostics.push(CompatibilityDiagnostic {
-        format: Format::Emf,
-        record_index: Some(record_index),
-        nested_record_index: None,
-        message: format!(
-          "EMF record {record_index} is nonconforming (type {}): {error}",
-          record.record_type
-        ),
-      }),
-    }
-  }
-  push_unique_metafile_diagnostic(
-    &mut diagnostics,
-    Format::Emf,
-    value.validate_header_metrics(),
-  );
-  if !value.trailing_data.is_empty() {
-    diagnostics.push(CompatibilityDiagnostic {
-      format: Format::Emf,
-      record_index: None,
-      nested_record_index: None,
-      message: format!(
-        "EMF contains {} bytes after EMR_EOF",
-        value.trailing_data.len()
-      ),
-    });
-  }
-  diagnostics
-}
-
-fn wmf_compatibility_diagnostics(value: &WmfMetafile) -> Vec<CompatibilityDiagnostic> {
-  let mut diagnostics = Vec::new();
-  if let Some(header) = &value.placeable_header {
-    push_unique_metafile_diagnostic(&mut diagnostics, Format::Wmf, header.validate());
-  }
-  for (record_index, record) in value.records.iter().enumerate() {
-    match record.parse_data() {
-      Ok(data) => {
-        if let Err(error) = data.validate_strict() {
-          diagnostics.push(CompatibilityDiagnostic {
-            format: Format::Wmf,
-            record_index: Some(record_index),
-            nested_record_index: None,
-            message: format!(
-              "WMF record {record_index} is nonconforming (function {}): {error}",
-              record.function
-            ),
-          });
-        }
-        match data.to_record_with_function(record.function) {
-          Ok(rebuilt) if rebuilt == *record => {}
-          Ok(_) => diagnostics.push(CompatibilityDiagnostic {
-            format: Format::Wmf,
-            record_index: Some(record_index),
-            nested_record_index: None,
-            message: format!(
-              "WMF record {record_index} differs after typed parse/write (function {})",
-              record.function
-            ),
-          }),
-          Err(error) => diagnostics.push(CompatibilityDiagnostic {
-            format: Format::Wmf,
-            record_index: Some(record_index),
-            nested_record_index: None,
-            message: format!(
-              "WMF record {record_index} cannot be rebuilt (function {}): {error}",
-              record.function
-            ),
-          }),
-        }
-      }
-      Err(error) => diagnostics.push(CompatibilityDiagnostic {
-        format: Format::Wmf,
-        record_index: Some(record_index),
-        nested_record_index: None,
-        message: format!(
-          "WMF record {record_index} is nonconforming (function {}): {error}",
-          record.function
-        ),
-      }),
-    }
-  }
-  push_unique_metafile_diagnostic(
-    &mut diagnostics,
-    Format::Wmf,
-    value.validate_header_metrics(),
-  );
-  if !value.trailing_data.is_empty() {
-    diagnostics.push(CompatibilityDiagnostic {
-      format: Format::Wmf,
-      record_index: None,
-      nested_record_index: None,
-      message: format!(
-        "WMF contains {} bytes after META_EOF",
-        value.trailing_data.len()
-      ),
-    });
-  }
-  diagnostics
-}
-
-fn push_unique_metafile_diagnostic(
-  diagnostics: &mut Vec<CompatibilityDiagnostic>,
-  format: Format,
-  result: Result<()>,
-) {
-  if let Err(error) = result {
-    let message = error.to_string();
-    if !diagnostics
-      .iter()
-      .any(|diagnostic| diagnostic.message.ends_with(&message))
-    {
-      diagnostics.push(CompatibilityDiagnostic {
-        format,
-        record_index: None,
-        nested_record_index: None,
-        message,
-      });
     }
   }
 }
@@ -554,16 +171,22 @@ mod tests {
   }
 
   #[test]
-  fn default_parse_preserves_compatibility_and_strict_parse_rejects_it() {
+  fn validation_reports_trailing_bytes_without_changing_them() {
     let mut bytes = minimal_wmf();
     bytes.extend_from_slice(&[0xAA, 0xBB]);
 
     let metafile = Metafile::from_bytes(&bytes).unwrap();
     assert_eq!(metafile.to_bytes().unwrap(), bytes);
-    assert_eq!(metafile.compatibility_diagnostics().len(), 1);
-    assert!(metafile.validate_strict().is_err());
-    assert!(Metafile::from_bytes_strict(&bytes).is_err());
-    assert!(Metafile::from_bytes_strict(&minimal_wmf()).is_ok());
+    let errors = metafile.validate();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].kind, ValidationErrorKind::TrailingData);
+    assert_eq!(errors[0].offset, 24);
+    assert!(
+      Metafile::from_bytes(&minimal_wmf())
+        .unwrap()
+        .validate()
+        .is_empty()
+    );
   }
 
   #[test]

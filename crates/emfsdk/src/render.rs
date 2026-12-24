@@ -29,6 +29,8 @@ mod gdi_hinting;
 mod gdi_line;
 mod gdi_wide_pen;
 mod path_coverage;
+mod picture;
+pub use picture::EmfPicture;
 pub mod stroke_font;
 mod text_layer;
 mod wmf_system_font;
@@ -299,49 +301,6 @@ pub struct RenderOptions {
   pub target_width_px: Option<u32>,
   pub target_height_px: Option<u32>,
   pub max_pixels: Option<u32>,
-  /// ClearType contrast used when GDI text is replayed into a color DIB.
-  ///
-  /// Windows exposes this as `SPI_GETFONTSMOOTHINGCONTRAST` in the range
-  /// 1000..=2200. The value divided by 1000 is the device-space gamma used
-  /// by GDI; out-of-range values are clamped to that documented range.
-  /// `None` preserves linear byte blending for callers without a captured
-  /// Windows rendering profile.
-  pub font_smoothing_contrast: Option<u16>,
-  /// Optional width of the host's metafile playback rectangle in device units.
-  ///
-  /// This is deliberately independent from [`Self::target_width_px`]. Office
-  /// fixed output can allocate an `N`-pixel bitmap, replay through a GDI+
-  /// destination rectangle with a different endpoint, and clip the result to
-  /// the allocated surface. Standalone playback defaults to the canvas width.
-  pub playback_width_px: Option<u32>,
-  /// Optional height of the host's metafile playback rectangle in device units.
-  ///
-  /// See [`Self::playback_width_px`]. Standalone playback defaults to the
-  /// canvas height.
-  pub playback_height_px: Option<u32>,
-  /// Optional playback width used only while GDI realizes metafile fonts.
-  ///
-  /// Most hosts use the ordinary playback rectangle above. A host that
-  /// allocates an `N`-pixel surface but exposes a different device endpoint
-  /// to the GDI font mapper can provide that endpoint independently without
-  /// moving or rescaling the remaining metafile records.
-  pub text_playback_width_px: Option<u32>,
-  /// Optional playback height used only while GDI realizes metafile fonts.
-  ///
-  /// `None` inherits [`Self::playback_height_px`].
-  pub text_playback_height_px: Option<u32>,
-  /// Optional playback width used while a monochrome destination realizes
-  /// metafile fonts.
-  ///
-  /// Transparent GDI+ playback can realize its color bitmap and one-bit
-  /// coverage surface through different destination endpoints. `None`
-  /// inherits [`Self::text_playback_width_px`] so ordinary callers retain one
-  /// shared font-mapper rectangle.
-  pub monochrome_text_playback_width_px: Option<u32>,
-  /// Optional monochrome font-playback height.
-  ///
-  /// `None` inherits [`Self::text_playback_height_px`].
-  pub monochrome_text_playback_height_px: Option<u32>,
   /// Preserve an unpainted destination as transparent output.
   ///
   /// GDI raster operations still require concrete destination samples. The
@@ -365,18 +324,75 @@ pub struct RenderOptions {
   /// rescales the raster. This matches filtered GDI+/Cairo image playback and
   /// prevents phase-biased moire in PDF consumers.
   pub filter_high_frequency_pattern_brushes: bool,
+  pub device: PlaybackDevice,
+  pub lifted: LiftedLayers,
+  pub wmf: WmfOptions,
+  pub office: OfficePlayback,
+}
+
+/// Device endpoints and text realization, independent of the destination surface.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PlaybackDevice {
+  /// ClearType contrast used when GDI text is replayed into a color DIB.
+  ///
+  /// Windows exposes this as `SPI_GETFONTSMOOTHINGCONTRAST` in the range
+  /// 1000..=2200. The value divided by 1000 is the device-space gamma used
+  /// by GDI; out-of-range values are clamped to that documented range.
+  /// `None` preserves linear byte blending for callers without a captured
+  /// Windows rendering profile.
+  pub font_smoothing_contrast: Option<u16>,
+  /// Optional width of the host's metafile playback rectangle in device units.
+  ///
+  /// This is deliberately independent from [`RenderOptions::target_width_px`]. Office
+  /// fixed output can allocate an `N`-pixel bitmap, replay through a GDI+
+  /// destination rectangle with a different endpoint, and clip the result to
+  /// the allocated surface. Standalone playback defaults to the canvas width.
+  pub width_px: Option<u32>,
+  /// Optional height of the host's metafile playback rectangle in device units.
+  ///
+  /// See [`Self::width_px`]. Standalone playback defaults to the
+  /// canvas height.
+  pub height_px: Option<u32>,
+  /// Optional playback width used only while GDI realizes metafile fonts.
+  ///
+  /// Most hosts use the ordinary playback rectangle above. A host that
+  /// allocates an `N`-pixel surface but exposes a different device endpoint
+  /// to the GDI font mapper can provide that endpoint independently without
+  /// moving or rescaling the remaining metafile records.
+  pub text_width_px: Option<u32>,
+  /// Optional playback height used only while GDI realizes metafile fonts.
+  ///
+  /// `None` inherits [`Self::height_px`].
+  pub text_height_px: Option<u32>,
+  /// Optional playback width used while a monochrome destination realizes
+  /// metafile fonts.
+  ///
+  /// Transparent GDI+ playback can realize its color bitmap and one-bit
+  /// coverage surface through different destination endpoints. `None`
+  /// inherits [`Self::text_width_px`] so ordinary callers retain one
+  /// shared font-mapper rectangle.
+  pub monochrome_text_width_px: Option<u32>,
+  /// Optional monochrome font-playback height.
+  ///
+  /// `None` inherits [`Self::text_height_px`].
+  pub monochrome_text_height_px: Option<u32>,
+}
+
+/// Layers already painted separately by a fixed-output host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiftedLayers {
   /// Replay text state without painting glyphs into the raster destination.
   ///
   /// This is useful when a fixed-output host lifts metafile text into its own
   /// native text layer. Text alignment and `TA_UPDATECP` state still advance,
   /// and `ETO_OPAQUE` background rectangles remain part of the raster replay.
-  pub suppress_text: bool,
+  pub text: bool,
   /// Skip solid-brush `PATCOPY` rectangles that a caller lifts into a vector
   /// layer with [`extract_metafile_solid_rects`].
   ///
   /// Other pattern fills and raster operations stay in the replay because
   /// they cannot be separated from the destination surface in general.
-  pub suppress_solid_pattern_rects: bool,
+  pub solid_pattern_rects: bool,
   /// Skip standalone `SRCCOPY` DIBs and adjacent masked-bitmap ROP pairs
   /// lifted with [`extract_metafile_bitmap_layers`].
   ///
@@ -384,40 +400,50 @@ pub struct RenderOptions {
   /// combinations recognized by LibreOffice's WMF reader are separable.
   /// Unmatched, non-binary, and destination-dependent bitmap records remain
   /// in the raster replay.
-  pub suppress_bitmap_layers: bool,
+  pub bitmaps: bool,
+}
+
+/// Source and conversion settings for Windows metafiles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WmfOptions {
   /// Physical playback header for a non-placeable WMF.
   ///
   /// This is intentionally caller-supplied rather than inferred from the
   /// byte stream: a standard WMF does not contain `METAFILEPICT.xExt/yExt`.
   /// Placeable WMFs retain their authored header and EMFs retain `Frame`.
-  pub wmf_external_header: Option<WmfExternalHeader>,
+  pub external_header: Option<WmfExternalHeader>,
   /// Captured Windows ANSI code page for WMF text with ANSI or default
   /// charset. Explicit character sets retain their own code page.
-  pub wmf_ansi_code_page: Option<u16>,
+  pub ansi_code_page: Option<u16>,
   /// Reference DC geometry used by a host that imports WMF through
   /// `SetWinMetaFileBits`. Natural text advances are measured on this device
   /// and stored in logical units before the final raster playback. `None`
   /// retains direct WMF playback. The physical frame and final pixel endpoint
   /// also determine the imported text mapping, without resizing the surface.
-  pub wmf_conversion_profile: Option<WmfConversionProfile>,
+  pub conversion_profile: Option<WmfConversionProfile>,
   /// Map a converted WMF through its GDI+ integer image source rectangle.
   /// When available, its frame supplies the geometry and font playback extents.
-  pub wmf_image_reference: Option<WmfImageReference>,
+  pub image_reference: Option<WmfImageReference>,
+}
+
+/// Fixed-output conventions for text, pens, and picture coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OfficePlayback {
   /// Host policy for semantic EMF text extraction. Raster playback is unchanged.
   pub emf_text_advance_quantization: EmfTextAdvanceQuantization,
   /// Use Word's fixed-output pen conversion when extracting an EMF vector
   /// drawing. This does not change standalone GDI raster playback.
-  pub word_emf_vector_pens: bool,
+  pub word_vector_pens: bool,
   /// Word realizes the logical LOGFONT metrics before the EMF page mapping.
   /// Native positive/negative height controls distinguish this from GDI's
   /// mapped-device font selection, including VDMX cell-height boundaries.
-  pub word_emf_logical_font_metrics: bool,
+  pub word_logical_font_metrics: bool,
   /// Realize classic solid strokes on an antialiased fixed-output surface.
   /// The density determines the minimum stroke coverage in that surface.
   pub classic_emf_antialiasing: Option<ClassicEmfAntialiasing>,
   /// Use the inclusive GDI+ frame for classic picture paths.
   /// Character positions retain their separate LOGFONT mapping.
-  pub office_emf_picture_frame: bool,
+  pub picture_frame: bool,
 }
 
 /// Playback policy for classic EMF on fixed-output effect surfaces.
@@ -463,22 +489,24 @@ impl RenderOptions {
   fn text_playback_width(self, surface: GdiTextSurface) -> Option<u32> {
     match surface {
       GdiTextSurface::Color | GdiTextSurface::Effect | GdiTextSurface::EffectMonochrome => {
-        self.text_playback_width_px
+        self.device.text_width_px
       }
       GdiTextSurface::Monochrome => self
-        .monochrome_text_playback_width_px
-        .or(self.text_playback_width_px),
+        .device
+        .monochrome_text_width_px
+        .or(self.device.text_width_px),
     }
   }
 
   fn text_playback_height(self, surface: GdiTextSurface) -> Option<u32> {
     match surface {
       GdiTextSurface::Color | GdiTextSurface::Effect | GdiTextSurface::EffectMonochrome => {
-        self.text_playback_height_px
+        self.device.text_height_px
       }
       GdiTextSurface::Monochrome => self
-        .monochrome_text_playback_height_px
-        .or(self.text_playback_height_px),
+        .device
+        .monochrome_text_height_px
+        .or(self.device.text_height_px),
     }
   }
 }
@@ -487,6 +515,8 @@ impl RenderOptions {
 pub enum RenderError {
   #[error("{0}")]
   Invalid(String),
+  #[error(transparent)]
+  Metafile(#[from] crate::Error),
 }
 
 impl From<String> for RenderError {
@@ -510,11 +540,10 @@ pub use vector::{
   extract_metafile_vector_drawing_with_options, extract_metafile_vector_prefix_with_options,
   extract_metafile_vector_scene, extract_metafile_vector_scene_with_options,
   extract_office_control_emf_text_drawing, extract_office_emf_text_drawing,
-  extract_powerpoint_embedded_wmf_drawing, extract_powerpoint_emf_text_drawing,
-  extract_powerpoint_text_drawing, extract_powerpoint_wmf_picture_drawing,
-  extract_wmf_effect_vector_scene, extract_word_emf_picture_layers,
-  extract_word_emf_plus_text_drawing, extract_word_wmf_picture_layers,
-  extract_word_wmf_text_drawing,
+  extract_powerpoint_emf_text_drawing, extract_powerpoint_text_drawing,
+  extract_powerpoint_wmf_picture_drawing, extract_wmf_effect_vector_scene,
+  extract_word_emf_picture_layers, extract_word_emf_plus_text_drawing,
+  extract_word_wmf_picture_layers, extract_word_wmf_text_drawing,
 };
 
 /// Renders a metafile using the default options, returning `None` for
@@ -575,8 +604,8 @@ pub fn decode_wmf_as_gdi_raster_with_options(
   if crate::detect_format(data) != Some(crate::Format::Wmf) {
     return Ok(None);
   }
-  options.wmf_conversion_profile = None;
-  options.wmf_image_reference = None;
+  options.wmf.conversion_profile = None;
+  options.wmf.image_reference = None;
   let transparent = options.transparent_background;
   options.transparent_background = false;
   if !transparent {
@@ -827,7 +856,10 @@ pub fn placeable_wmf_text_viewport_scale(
   let (x, y) = wmf_conversion_frame_scale(
     &metafile,
     RenderOptions {
-      wmf_conversion_profile: Some(profile),
+      wmf: crate::render::WmfOptions {
+        conversion_profile: Some(profile),
+        ..Default::default()
+      },
       ..RenderOptions::default()
     },
   )?;
@@ -927,11 +959,11 @@ fn decode_transparent_metafile_as_raster(
   data: &[u8],
   mut options: RenderOptions,
 ) -> Result<Option<DecodedMetafile>, String> {
-  let effect_surface = options.classic_emf_antialiasing.is_some()
+  let effect_surface = options.office.classic_emf_antialiasing.is_some()
     && crate::detect_format(data) == Some(crate::Format::Emf)
     && !emf_contains_emf_plus(data)?;
   if !effect_surface {
-    options.classic_emf_antialiasing = None;
+    options.office.classic_emf_antialiasing = None;
   }
   let binary_coverage = if effect_surface {
     None
@@ -964,7 +996,7 @@ fn decode_transparent_metafile_as_raster(
   } else {
     black
   };
-  let color_surface = match options.classic_emf_antialiasing {
+  let color_surface = match options.office.classic_emf_antialiasing {
     Some(ClassicEmfAntialiasing::MaterialTexture) => GdiTextSurface::EffectMonochrome,
     Some(_) => GdiTextSurface::Effect,
     None => GdiTextSurface::Color,
@@ -1125,10 +1157,14 @@ pub fn metafile_text_can_be_lifted_with_options(
     &embedded.data
   };
   let word_minimum = options
-    .word_emf_vector_pens
+    .office
+    .word_vector_pens
     .then(|| {
       let vector_options = RenderOptions {
-        suppress_text: true,
+        lifted: crate::render::LiftedLayers {
+          text: true,
+          ..options.lifted
+        },
         ..options
       };
       extract_metafile_vector_drawing_with_options(data, Some("image/emf"), vector_options)
@@ -1142,7 +1178,7 @@ pub fn metafile_text_can_be_lifted_with_options(
       )
     })
     .flatten();
-  text_layer::can_lift(data, word_minimum, options.word_emf_logical_font_metrics)
+  text_layer::can_lift(data, word_minimum, options.office.word_logical_font_metrics)
 }
 
 /// Whether a placeable WMF has one independently liftable text record in its
@@ -1254,7 +1290,7 @@ pub fn extract_metafile_solid_rects_with_options(
     if let Ok(Some(embedded)) = crate::wmf::embedded_enhanced_metafile(data) {
       return extract_emf_solid_rects(&embedded.data);
     }
-    return extract_wmf_solid_rects(data, options.wmf_external_header);
+    return extract_wmf_solid_rects(data, options.wmf.external_header);
   }
   Vec::new()
 }
@@ -1287,7 +1323,7 @@ pub fn extract_metafile_bitmap_layers_with_options(
   if matches!(crate::wmf::embedded_enhanced_metafile(data), Ok(Some(_))) {
     return Vec::new();
   }
-  extract_wmf_bitmap_layers(data, options.wmf_external_header)
+  extract_wmf_bitmap_layers(data, options.wmf.external_header)
 }
 
 /// Preserve a full-frame opaque WMF StretchDIB picture at its source resolution.
@@ -1346,13 +1382,14 @@ fn extract_wmf_bitmap_picture_with_options(
   options: RenderOptions,
   viewport: WmfBitmapViewport,
 ) -> Option<MetafileBitmapPicture> {
-  if options.suppress_bitmap_layers
+  if options.lifted.bitmaps
     || options.monochrome_dib_palette_override.is_some()
     || !crate::wmf::looks_like_wmf(data)
   {
     return None;
   }
-  if let Some(emf) = crate::wmf::embedded_enhanced_metafile(data).ok()? {
+  let metafile = WmfMetafileRef::from_bytes(data).ok()?;
+  if let Some(emf) = crate::wmf::embedded_emf(metafile).ok()? {
     // A validated WMFC stream replaces the classic fallback. Its own
     // inclusive device frame determines where the DIB samples end.
     return match viewport {
@@ -1362,11 +1399,10 @@ fn extract_wmf_bitmap_picture_with_options(
       _ => None,
     };
   }
-  let metafile = WmfMetafileRef::from_bytes(data).ok()?;
   let word = matches!(viewport, WmfBitmapViewport::Word);
   let powerpoint_gray = matches!(viewport, WmfBitmapViewport::PowerPointGray);
   let powerpoint = powerpoint_gray || matches!(viewport, WmfBitmapViewport::PowerPointPicture);
-  let mut state = WmfSolidRectState::new(&metafile, options.wmf_external_header);
+  let mut state = WmfSolidRectState::new(&metafile, options.wmf.external_header);
   let effect = matches!(viewport, WmfBitmapViewport::Effect);
   if effect {
     vector::map_effect_bitmap(&metafile, options, &mut state)?;
@@ -1522,7 +1558,7 @@ fn extract_wmf_bitmap_picture_with_options(
   let (bitmap, color, [mut x, mut y, mut width, mut height]) = bitmap?;
   let source_size = [bitmap.src_width as u32, bitmap.src_height as u32];
   if powerpoint {
-    let reference = options.wmf_image_reference?;
+    let reference = options.wmf.image_reference?;
     let (frame_w, frame_h) = wmf_conversion_physical_frame(&metafile, options)?;
     if powerpoint_gray
       && metafile
@@ -1675,11 +1711,11 @@ fn extract_emf_text_runs(data: &[u8], options: RenderOptions) -> Vec<MetafileTex
   let Some(mut pos) = emf_header_record_size(data) else {
     return Vec::new();
   };
-  let mut state = match EmfTextState::new(data, options.emf_text_advance_quantization) {
+  let mut state = match EmfTextState::new(data, options.office.emf_text_advance_quantization) {
     Ok(state) => state,
     Err(_) => return Vec::new(),
   };
-  state.logical_font_metrics = options.word_emf_logical_font_metrics;
+  state.logical_font_metrics = options.office.word_logical_font_metrics;
   let mut emf_plus = false;
   let mut runs = Vec::new();
   let mut requires_raster_backdrop = false;
@@ -3422,9 +3458,10 @@ fn extract_wmf_text_runs(data: &[u8], options: RenderOptions) -> Vec<MetafileTex
   let Ok(metafile) = WmfMetafileRef::from_bytes(data) else {
     return Vec::new();
   };
-  let mut state = WmfTextState::new(&metafile, options.wmf_external_header);
+  let mut state = WmfTextState::new(&metafile, options.wmf.external_header);
   if let Some(frame) = options
-    .wmf_image_reference
+    .wmf
+    .image_reference
     .and_then(|r| r.picture_frame(&metafile))
   {
     // ScaleViewportExt truncates the scaled integer extent before subsequent
@@ -3442,7 +3479,8 @@ fn extract_wmf_text_runs(data: &[u8], options: RenderOptions) -> Vec<MetafileTex
   state.conversion_canvas = wmf_conversion_canvas_size(&metafile, options);
   state.initialize_system_font(
     options
-      .wmf_conversion_profile
+      .wmf
+      .conversion_profile
       .and_then(|p| p.initial_system_font),
   );
   let mut runs = Vec::new();
@@ -3518,7 +3556,7 @@ fn extract_wmf_text_runs(data: &[u8], options: RenderOptions) -> Vec<MetafileTex
           state.current_font.text_charset(),
           state
             .current_font
-            .ansi_code_page(options.wmf_ansi_code_page),
+            .ansi_code_page(options.wmf.ansi_code_page),
           &[],
         );
         if let Some(mut run) = state.text_run(text, value.x_start, value.y_start, None) {
@@ -3532,7 +3570,7 @@ fn extract_wmf_text_runs(data: &[u8], options: RenderOptions) -> Vec<MetafileTex
           state.current_font.text_charset(),
           state
             .current_font
-            .ansi_code_page(options.wmf_ansi_code_page),
+            .ansi_code_page(options.wmf.ansi_code_page),
           &value.dx,
         );
         if let Some(mut run) = state.text_run(text, value.x, value.y, advances.as_deref()) {
@@ -3631,6 +3669,7 @@ fn decode_emf_as_raster(
     return Ok(None);
   };
 
+  let mut content = picture::EmfContent::default();
   let mut bitmap_record = None;
   let mut bitmap_count = 0usize;
   let mut needs_vector_replay = false;
@@ -3643,6 +3682,10 @@ fn decode_emf_as_raster(
         "invalid EMF record at offset {pos}: type=0x{record_type:08x} size={record_size}"
       ));
     }
+    content.observe(EmfRecordRef {
+      record_type,
+      data: &data[pos + EMF_RECORD_HEADER_SIZE..pos + record_size],
+    });
     if matches!(
       record_type,
       EMR_BIT_BLT | EMR_STRETCH_BLT | EMR_SET_DIBITS_TO_DEVICE | EMR_STRETCH_DIBITS
@@ -3665,19 +3708,13 @@ fn decode_emf_as_raster(
     }
   }
 
-  if needs_vector_replay || force_vector_replay {
-    return decode_vector_emf_as_png_with_dc_mode(data, options, text_surface, gdi_plus_dc_mode)
-      .map(Some);
+  if !needs_vector_replay
+    && !force_vector_replay
+    && let Some((record_type, record_offset, record_size)) = bitmap_record
+  {
+    return decode_bitmap_record_as_raster(data, record_type, record_offset, record_size).map(Some);
   }
-
-  let (record_type, record_offset, record_size) = match bitmap_record {
-    Some(record) => record,
-    None => {
-      return decode_vector_emf_as_png_with_dc_mode(data, options, text_surface, gdi_plus_dc_mode)
-        .map(Some);
-    }
-  };
-  decode_bitmap_record_as_raster(data, record_type, record_offset, record_size).map(Some)
+  rasterize_emf(data, options, text_surface, gdi_plus_dc_mode, content).map(Some)
 }
 
 fn emf_record_needs_vector_replay(record_type: u32) -> bool {
@@ -4808,7 +4845,7 @@ impl RenderFontCache {
     options: RenderOptions,
   ) -> WmfTextFont {
     let mut font = wmf_text_font(value);
-    if options.wmf_conversion_profile.is_some()
+    if options.wmf.conversion_profile.is_some()
       && font.text_charset() == crate::wmf::WmfCharacterSet::Ansi.raw()
     {
       self.substitute_ansi_family(&mut font.family, value.pitch_and_family);
@@ -6955,20 +6992,21 @@ impl EmfVectorState {
     let original_frame = emf_playback_geometry(data)?;
     let natural_width = original_frame.width;
     let natural_height = original_frame.height;
-    let geometry = if options.office_emf_picture_frame {
+    let geometry = if options.office.picture_frame {
       emf_gdiplus_playback_geometry(data)?
     } else {
       original_frame
     };
     let (width, height) = options.resolved_canvas_size(natural_width, natural_height);
-    let output_scale_x = options.output_scale(options.playback_width_px, width, geometry.width);
-    let output_scale_y = options.output_scale(options.playback_height_px, height, geometry.height);
+    let output_scale_x = options.output_scale(options.device.width_px, width, geometry.width);
+    let output_scale_y = options.output_scale(options.device.height_px, height, geometry.height);
     let text_output_scale_x = options.output_scale(
       options
         .text_playback_width(text_surface)
-        .or(options.playback_width_px)
+        .or(options.device.width_px)
         .or_else(|| {
           options
+            .office
             .classic_emf_antialiasing
             .filter(|profile| profile.uses_device_samples())
             .map(|_| width.saturating_sub(1).max(1) as u32)
@@ -6979,13 +7017,14 @@ impl EmfVectorState {
     let text_output_scale_y = options.output_scale(
       options
         .text_playback_height(text_surface)
-        .or(options.playback_height_px),
+        .or(options.device.height_px),
       height,
       natural_height,
     );
     // Font realization uses the integral reference-device extent. Pen and
     // clip coordinates retain the physical Frame conversion through GIQ.
     let (text_output_scale_x, text_output_scale_y) = if options
+      .office
       .classic_emf_antialiasing
       .is_some_and(ClassicEmfAntialiasing::uses_device_samples)
     {
@@ -7016,7 +7055,7 @@ impl EmfVectorState {
       text_output_scale_x,
       text_output_scale_y,
       wmf_compatible_playback: false,
-      classic_emf_antialiasing: options.classic_emf_antialiasing,
+      classic_emf_antialiasing: options.office.classic_emf_antialiasing,
       map_mode: EmrMapMode::Text,
       window_org_x: 0,
       window_org_y: 0,
@@ -7062,9 +7101,12 @@ impl EmfVectorState {
       emf_plus_objects: Vec::new(),
       emf_plus_object_assembler: EmfPlusObjectAssembler::default(),
       font_cache: RenderFontCache::load(),
-      font_gamma_ramp: options.font_smoothing_contrast.map(GdiFontGammaRamp::new),
+      font_gamma_ramp: options
+        .device
+        .font_smoothing_contrast
+        .map(GdiFontGammaRamp::new),
       text_surface,
-      suppress_text: options.suppress_text,
+      suppress_text: options.lifted.text,
       rgb,
       gdi_plus_dc_destination: None,
     })
@@ -9389,11 +9431,29 @@ fn decode_vector_emf_as_png(
   decode_vector_emf_as_png_with_dc_mode(data, options, text_surface, GdiPlusDcMode::Direct)
 }
 
+#[cfg(test)]
 fn decode_vector_emf_as_png_with_dc_mode(
   data: &[u8],
   options: RenderOptions,
   text_surface: GdiTextSurface,
   gdi_plus_dc_mode: GdiPlusDcMode,
+) -> Result<DecodedMetafile, String> {
+  let picture = EmfPicture::from_bytes(data).map_err(|e| e.to_string())?;
+  rasterize_emf(
+    data,
+    options,
+    text_surface,
+    gdi_plus_dc_mode,
+    picture.content,
+  )
+}
+
+fn rasterize_emf(
+  data: &[u8],
+  options: RenderOptions,
+  text_surface: GdiTextSurface,
+  gdi_plus_dc_mode: GdiPlusDcMode,
+  content: picture::EmfContent,
 ) -> Result<DecodedMetafile, String> {
   let mut state = if text_surface == GdiTextSurface::Color {
     EmfVectorState::new_with_options(data, options)?
@@ -9402,7 +9462,7 @@ fn decode_vector_emf_as_png_with_dc_mode(
   };
   let mut pos =
     emf_header_record_size(data).ok_or_else(|| "invalid EMF header record".to_string())?;
-  let contains_emf_plus = emf_contains_emf_plus(data)?;
+  let contains_emf_plus = content.has_plus;
   if gdi_plus_dc_mode == GdiPlusDcMode::Scratch && !contains_emf_plus {
     state.begin_gdi_plus_dc();
   }
@@ -9558,7 +9618,7 @@ fn decode_vector_emf_as_png_with_dc_mode(
         state.set_pixel(
           x.round() as i32,
           y.round() as i32,
-          read_color_ref(data, pos + 16)?,
+          content.read_color(data, pos + 16)?,
         );
       }
       EMR_SET_ROP_2 if record_size >= 12 => {
@@ -9584,7 +9644,7 @@ fn decode_vector_emf_as_png_with_dc_mode(
         state.current_pos = next;
       }
       EMR_SET_TEXT_COLOR if record_size >= 12 => {
-        state.text_color = read_color_ref(data, pos + 8)?;
+        state.text_color = content.read_color(data, pos + 8)?;
       }
       EMR_SET_TEXT_ALIGN if record_size >= 12 => {
         state.text_alignment =
@@ -9616,7 +9676,7 @@ fn decode_vector_emf_as_png_with_dc_mode(
             emf_pen_from_style(
               style,
               EmfPen {
-                color: read_color_ref(data, pos + 24)?,
+                color: content.read_color(data, pos + 24)?,
                 alpha: u8::MAX,
                 width,
                 width_space: if width == 1 {
@@ -9636,7 +9696,7 @@ fn decode_vector_emf_as_png_with_dc_mode(
         let object_id = read_u32(data, pos + 8)?;
         state
           .brush_colors
-          .insert(object_id, read_color_ref(data, pos + 16)?);
+          .insert(object_id, content.read_color(data, pos + 16)?);
         let brush_style = read_u32(data, pos + 12)
           .ok()
           .and_then(|value| u16::try_from(value).ok())
@@ -9662,7 +9722,7 @@ fn decode_vector_emf_as_png_with_dc_mode(
             emf_pen_from_style(
               style,
               EmfPen {
-                color: read_color_ref(data, pos + 40)?,
+                color: content.read_color(data, pos + 40)?,
                 alpha: u8::MAX,
                 width,
                 width_space: if style & 0x0001_0000 == 0 {
@@ -9901,7 +9961,7 @@ fn decode_vector_emf_as_png_with_dc_mode(
             // PATCOPY rectangles: the destination and selected brush remain
             // meaningful even though all four bitmap offsets and sizes are
             // zero.
-            let lifted_solid_rect = options.suppress_solid_pattern_rects
+            let lifted_solid_rect = options.lifted.solid_pattern_rects
               && rop == WmfTernaryRasterOperationCode::PATCOPY
               && state.current_brush_is_solid;
             if !lifted_solid_rect {
@@ -10285,7 +10345,8 @@ fn metafile_binary_coverage(
 ) -> Result<Option<BinaryCoverage>, String> {
   let mode = |converted_wmf: bool| {
     if options
-      .wmf_image_reference
+      .wmf
+      .image_reference
       .map_or(converted_wmf, |reference| reference.alpha_from_scratch_dc)
     {
       BinaryCoverage::ScratchDc
@@ -10308,7 +10369,7 @@ fn metafile_binary_coverage(
         // Word converts this pair to a GDI+ image. Only pixels changed
         // on the scratch DC survive. Unioning a second monochrome pass
         // fills holes in the ClearType caption below a scaled icon.
-        return Ok(Some(mode(options.wmf_conversion_profile.is_some())));
+        return Ok(Some(mode(options.wmf.conversion_profile.is_some())));
       }
     }
     return Ok(None);
@@ -10747,13 +10808,14 @@ impl WmfRenderState {
     gdi_plus_dc_mode: GdiPlusDcMode,
   ) -> Result<Self, String> {
     let (window_org_x, window_org_y, window_ext_x, window_ext_y) =
-      wmf_initial_window(metafile, options.wmf_external_header);
+      wmf_initial_window(metafile, options.wmf.external_header);
     let natural_width = window_ext_x.unsigned_abs().max(1) as usize;
     let natural_height = window_ext_y.unsigned_abs().max(1) as usize;
     let (width, height) = options.resolved_canvas_size(natural_width, natural_height);
     let conversion_frame_scale = wmf_conversion_frame_scale(metafile, options);
     let initial_system_font = options
-      .wmf_conversion_profile
+      .wmf
+      .conversion_profile
       .and_then(|profile| profile.initial_system_font)
       .filter(|profile| profile.is_supported());
     let output_scale = |playback: Option<u32>, canvas, natural| {
@@ -10771,20 +10833,19 @@ impl WmfRenderState {
         let sy = h / natural_height as f32;
         (sx, sy, sx, sy)
       } else {
-        let output_scale_x = options.output_scale(options.playback_width_px, width, natural_width);
-        let output_scale_y =
-          options.output_scale(options.playback_height_px, height, natural_height);
+        let output_scale_x = options.output_scale(options.device.width_px, width, natural_width);
+        let output_scale_y = options.output_scale(options.device.height_px, height, natural_height);
         let text_output_scale_x = output_scale(
           options
             .text_playback_width(text_surface)
-            .or(options.playback_width_px),
+            .or(options.device.width_px),
           width,
           natural_width,
         ) * conversion_frame_scale.map_or(1.0, |scale| scale.0);
         let text_output_scale_y = output_scale(
           options
             .text_playback_height(text_surface)
-            .or(options.playback_height_px),
+            .or(options.device.height_px),
           height,
           natural_height,
         ) * conversion_frame_scale.map_or(1.0, |scale| scale.1);
@@ -10805,7 +10866,7 @@ impl WmfRenderState {
     let mut state = Self {
       conversion_canvas: wmf_conversion_canvas_size(metafile, options),
       image_viewport: image.map(|image| image.viewport),
-      image_reference_device_aspect: options.wmf_image_reference.and_then(|reference| {
+      image_reference_device_aspect: options.wmf.image_reference.and_then(|reference| {
         let [width, height] = reference.device_pixels.map(|value| value as f32);
         let [width_mm, height_mm] = reference.device_millimeters.map(|value| value as f32);
         let aspect = (height_mm / height) / (width_mm / width);
@@ -10875,9 +10936,12 @@ impl WmfRenderState {
         emf_plus_objects: Vec::new(),
         emf_plus_object_assembler: EmfPlusObjectAssembler::default(),
         font_cache: RenderFontCache::load(),
-        font_gamma_ramp: options.font_smoothing_contrast.map(GdiFontGammaRamp::new),
+        font_gamma_ramp: options
+          .device
+          .font_smoothing_contrast
+          .map(GdiFontGammaRamp::new),
         text_surface,
-        suppress_text: options.suppress_text,
+        suppress_text: options.lifted.text,
         rgb,
         gdi_plus_dc_destination: None,
       },
@@ -11274,7 +11338,7 @@ fn decode_wmf_as_raster(
 
   let metafile = WmfMetafileRef::from_bytes(data).map_err(|err| err.to_string())?;
   if let Ok(Some(embedded)) = crate::wmf::embedded_enhanced_metafile(data) {
-    let (_, _, width, height) = wmf_initial_window(&metafile, options.wmf_external_header);
+    let (_, _, width, height) = wmf_initial_window(&metafile, options.wmf.external_header);
     let (width, height) = options.resolved_canvas_size(
       width.unsigned_abs() as usize,
       height.unsigned_abs() as usize,
@@ -11548,7 +11612,7 @@ fn decode_wmf_as_raster(
           state.current_font.text_charset(),
           state
             .current_font
-            .ansi_code_page(options.wmf_ansi_code_page),
+            .ansi_code_page(options.wmf.ansi_code_page),
           &[],
         );
         let advances = state.converted_text_advances(&text);
@@ -11574,7 +11638,7 @@ fn decode_wmf_as_raster(
           state.current_font.text_charset(),
           state
             .current_font
-            .ansi_code_page(options.wmf_ansi_code_page),
+            .ansi_code_page(options.wmf.ansi_code_page),
           &value.dx,
         );
         let advances = advances.or_else(|| state.converted_text_advances(&text));
@@ -11616,7 +11680,7 @@ fn decode_wmf_as_raster(
         let right = left + i32::from(value.width);
         let bottom = top + i32::from(value.height);
         let rop = value.raster_operation_code();
-        let lifted_solid_rect = options.suppress_solid_pattern_rects
+        let lifted_solid_rect = options.lifted.solid_pattern_rects
           && rop == WmfTernaryRasterOperationCode::PATCOPY
           && state.current_pattern_brush.is_none()
           && state.current_solid_brush
@@ -11628,7 +11692,7 @@ fn decode_wmf_as_raster(
         }
       }
       WmfRecordData::StretchDib(value) => {
-        if !options.suppress_bitmap_layers
+        if !options.lifted.bitmaps
           && value.raster_operation_code() == WmfTernaryRasterOperationCode::SRCAND
           && let Some(WmfRecordData::StretchDib(second)) = records
             .peek()
@@ -11692,7 +11756,7 @@ fn decode_wmf_as_raster(
           .peek()
           .copied()
           .and_then(|record| record.parse_data().ok());
-        if !options.suppress_bitmap_layers
+        if !options.lifted.bitmaps
           && value.raster_operation_code() == WmfTernaryRasterOperationCode::SRCAND
           && let Some(WmfRecordData::DibStretchBlt(second)) = next.as_ref()
           && second.raster_operation_code() == WmfTernaryRasterOperationCode::SRCINVERT
@@ -11711,7 +11775,7 @@ fn decode_wmf_as_raster(
           records.next();
           continue;
         }
-        if options.suppress_bitmap_layers {
+        if options.lifted.bitmaps {
           if let Some(WmfRecordData::DibStretchBlt(second)) = next
             && wmf_masked_bitmap_pair(&value, &second).is_some()
           {
@@ -11826,7 +11890,7 @@ fn wmf_conversion_physical_frame(
       )
     })
   } else {
-    options.wmf_external_header.map(|header| {
+    options.wmf.external_header.map(|header| {
       (
         header.width_hundredths_mm as f32,
         header.height_hundredths_mm as f32,
@@ -11834,7 +11898,7 @@ fn wmf_conversion_physical_frame(
     })
   };
   authored.or_else(|| {
-    let inch = options.wmf_image_reference?.fallback_units_per_inch;
+    let inch = options.wmf.image_reference?.fallback_units_per_inch;
     if inch == 0 {
       return None;
     }
@@ -11872,7 +11936,7 @@ fn wmf_image_playback(
   options: RenderOptions,
   canvas: [u32; 2],
 ) -> Option<WmfImagePlayback> {
-  let reference = options.wmf_image_reference?;
+  let reference = options.wmf.image_reference?;
   let (w, h) = wmf_conversion_physical_frame(metafile, options)?;
   let device = reference
     .device_pixels
@@ -11897,7 +11961,7 @@ fn wmf_conversion_canvas_size(
   metafile: &WmfMetafileRef<'_>,
   options: RenderOptions,
 ) -> Option<(f32, f32)> {
-  let profile = options.wmf_conversion_profile?;
+  let profile = options.wmf.conversion_profile?;
   wmf_physical_viewport_size(profile, wmf_conversion_physical_frame(metafile, options)?)
 }
 
@@ -11918,7 +11982,7 @@ fn wmf_conversion_frame_scale(
   metafile: &WmfMetafileRef<'_>,
   options: RenderOptions,
 ) -> Option<(f32, f32)> {
-  let profile = options.wmf_conversion_profile?;
+  let profile = options.wmf.conversion_profile?;
   wmf_physical_viewport_scale(profile, wmf_conversion_physical_frame(metafile, options)?)
 }
 
@@ -13390,7 +13454,10 @@ fn emf_plus_image(
         bytes,
         None,
         RenderOptions {
-          suppress_text,
+          lifted: crate::render::LiftedLayers {
+            text: suppress_text,
+            ..Default::default()
+          },
           ..Default::default()
         },
       )
@@ -14853,12 +14920,24 @@ fn read_points_i16(data: &[u8], offset: usize, count: usize) -> Option<Vec<EmfPo
 }
 
 fn read_color_ref(data: &[u8], offset: usize) -> Result<EmfColor, String> {
-  let color_ref = read_u32(data, offset)?;
-  Ok(EmfColor {
-    r: (color_ref & 0xff) as u8,
-    g: ((color_ref >> 8) & 0xff) as u8,
-    b: ((color_ref >> 16) & 0xff) as u8,
-  })
+  picture::EmfContent::default().read_color(data, offset)
+}
+
+impl picture::EmfContent {
+  fn read_color(self, data: &[u8], offset: usize) -> Result<EmfColor, String> {
+    let [red, green, blue, reserved] = read_u32(data, offset)?.to_le_bytes();
+    let c = self.resolve(crate::types::ColorRef {
+      red,
+      green,
+      blue,
+      reserved,
+    });
+    Ok(EmfColor {
+      r: c.red,
+      g: c.green,
+      b: c.blue,
+    })
+  }
 }
 
 fn read_xform(data: &[u8], offset: usize) -> Result<EmfTransform, String> {
@@ -15528,6 +15607,18 @@ mod tests {
     EmfRecordData, EmrBitmapBuffer, EmrStretchDiBits, PointL, RectL, SdkEnumValue, SizeL,
     WmfHeader, WmfMetafile, WmfRecord, WmfRecordData, XForm,
   };
+
+  fn drawingml_picture_options() -> RenderOptions {
+    let mut options = RenderOptions::default();
+    options.office.picture_frame = true;
+    options
+  }
+
+  fn lift_solid_rects() -> RenderOptions {
+    let mut options = RenderOptions::default();
+    options.lifted.solid_pattern_rects = true;
+    options
+  }
 
   #[test]
   #[ignore]
@@ -16385,7 +16476,10 @@ mod tests {
     let runs = super::extract_emf_text_runs(
       &data,
       RenderOptions {
-        word_emf_logical_font_metrics: true,
+        office: OfficePlayback {
+          word_logical_font_metrics: true,
+          ..Default::default()
+        },
         ..Default::default()
       },
     );
@@ -16531,8 +16625,11 @@ mod tests {
         &data,
         Some("image/x-emf"),
         RenderOptions {
-          emf_text_advance_quantization:
-            super::EmfTextAdvanceQuantization::IndividualProjectedCells,
+          office: OfficePlayback {
+            emf_text_advance_quantization:
+              super::EmfTextAdvanceQuantization::IndividualProjectedCells,
+            ..Default::default()
+          },
           ..RenderOptions::default()
         },
       )
@@ -16909,8 +17006,14 @@ mod tests {
       super::metafile_physical_size(&independent, Some("image/emf"))
     );
     let options = RenderOptions {
-      suppress_text: true,
-      word_emf_vector_pens: true,
+      lifted: LiftedLayers {
+        text: true,
+        ..Default::default()
+      },
+      office: OfficePlayback {
+        word_vector_pens: true,
+        ..Default::default()
+      },
       ..RenderOptions::default()
     };
     let direct =
@@ -16956,8 +17059,11 @@ mod tests {
       emf
     };
     let word = RenderOptions {
-      word_emf_vector_pens: true,
-      word_emf_logical_font_metrics: true,
+      office: OfficePlayback {
+        word_vector_pens: true,
+        word_logical_font_metrics: true,
+        ..Default::default()
+      },
       ..RenderOptions::default()
     };
     assert!(!super::metafile_text_can_be_lifted(
@@ -17339,29 +17445,37 @@ mod tests {
         target_width_px: Some(200),
         target_height_px: Some(100),
         max_pixels: None,
-        font_smoothing_contrast: None,
-        playback_width_px: None,
-        playback_height_px: None,
-        text_playback_width_px: None,
-        text_playback_height_px: None,
-        monochrome_text_playback_width_px: None,
-        monochrome_text_playback_height_px: None,
         transparent_background: false,
         background_color: None,
         monochrome_dib_palette_override: None,
         filter_high_frequency_pattern_brushes: false,
-        suppress_text: false,
-        suppress_solid_pattern_rects: false,
-        suppress_bitmap_layers: false,
-        wmf_external_header: None,
-        wmf_ansi_code_page: None,
-        wmf_conversion_profile: None,
-        wmf_image_reference: None,
-        emf_text_advance_quantization: Default::default(),
-        word_emf_vector_pens: false,
-        word_emf_logical_font_metrics: false,
-        classic_emf_antialiasing: None,
-        office_emf_picture_frame: false,
+        device: PlaybackDevice {
+          font_smoothing_contrast: None,
+          width_px: None,
+          height_px: None,
+          text_width_px: None,
+          text_height_px: None,
+          monochrome_text_width_px: None,
+          monochrome_text_height_px: None
+        },
+        lifted: LiftedLayers {
+          text: false,
+          solid_pattern_rects: false,
+          bitmaps: false
+        },
+        wmf: WmfOptions {
+          external_header: None,
+          ansi_code_page: None,
+          conversion_profile: None,
+          image_reference: None
+        },
+        office: OfficePlayback {
+          emf_text_advance_quantization: Default::default(),
+          word_vector_pens: false,
+          word_logical_font_metrics: false,
+          classic_emf_antialiasing: None,
+          picture_frame: false
+        }
       }
       .resolved_canvas_size(400, 300),
       (200, 100)
@@ -17371,29 +17485,37 @@ mod tests {
         target_width_px: Some(400),
         target_height_px: Some(300),
         max_pixels: None,
-        font_smoothing_contrast: None,
-        playback_width_px: None,
-        playback_height_px: None,
-        text_playback_width_px: None,
-        text_playback_height_px: None,
-        monochrome_text_playback_width_px: None,
-        monochrome_text_playback_height_px: None,
         transparent_background: false,
         background_color: None,
         monochrome_dib_palette_override: None,
         filter_high_frequency_pattern_brushes: false,
-        suppress_text: false,
-        suppress_solid_pattern_rects: false,
-        suppress_bitmap_layers: false,
-        wmf_external_header: None,
-        wmf_ansi_code_page: None,
-        wmf_conversion_profile: None,
-        wmf_image_reference: None,
-        emf_text_advance_quantization: Default::default(),
-        word_emf_vector_pens: false,
-        word_emf_logical_font_metrics: false,
-        classic_emf_antialiasing: None,
-        office_emf_picture_frame: false,
+        device: PlaybackDevice {
+          font_smoothing_contrast: None,
+          width_px: None,
+          height_px: None,
+          text_width_px: None,
+          text_height_px: None,
+          monochrome_text_width_px: None,
+          monochrome_text_height_px: None
+        },
+        lifted: LiftedLayers {
+          text: false,
+          solid_pattern_rects: false,
+          bitmaps: false
+        },
+        wmf: WmfOptions {
+          external_header: None,
+          ansi_code_page: None,
+          conversion_profile: None,
+          image_reference: None
+        },
+        office: OfficePlayback {
+          emf_text_advance_quantization: Default::default(),
+          word_vector_pens: false,
+          word_logical_font_metrics: false,
+          classic_emf_antialiasing: None,
+          picture_frame: false
+        }
       }
       .resolved_canvas_size(76, 76),
       (400, 300)
@@ -17430,8 +17552,11 @@ mod tests {
       RenderOptions {
         target_width_px: Some(4),
         target_height_px: Some(3),
-        playback_width_px: Some(5),
-        playback_height_px: Some(3),
+        device: PlaybackDevice {
+          width_px: Some(5),
+          height_px: Some(3),
+          ..Default::default()
+        },
         ..RenderOptions::default()
       },
     )
@@ -17658,7 +17783,10 @@ mod tests {
         &bytes,
         Some("image/x-wmf"),
         RenderOptions {
-          suppress_text,
+          lifted: LiftedLayers {
+            text: suppress_text,
+            ..Default::default()
+          },
           ..RenderOptions::default()
         },
       )
@@ -17760,7 +17888,10 @@ mod tests {
         &bytes,
         Some("image/x-wmf"),
         RenderOptions {
-          suppress_solid_pattern_rects,
+          lifted: LiftedLayers {
+            solid_pattern_rects: suppress_solid_pattern_rects,
+            ..Default::default()
+          },
           ..RenderOptions::default()
         },
       )
@@ -17840,7 +17971,10 @@ mod tests {
       &bytes,
       Some("image/x-wmf"),
       RenderOptions {
-        wmf_external_header: Some(external_header),
+        wmf: WmfOptions {
+          external_header: Some(external_header),
+          ..Default::default()
+        },
         ..RenderOptions::default()
       },
     );
@@ -17854,7 +17988,10 @@ mod tests {
       &bytes,
       Some("image/x-wmf"),
       RenderOptions {
-        wmf_external_header: Some(external_header),
+        wmf: WmfOptions {
+          external_header: Some(external_header),
+          ..Default::default()
+        },
         ..RenderOptions::default()
       },
     )
@@ -17883,12 +18020,15 @@ mod tests {
       &bytes,
       Some("image/x-wmf"),
       RenderOptions {
-        wmf_external_header: Some(WmfExternalHeader {
-          width_hundredths_mm: 0,
-          height_hundredths_mm: 212,
-          reference_device_dpi_x: 96,
-          reference_device_dpi_y: 96,
-        }),
+        wmf: WmfOptions {
+          external_header: Some(WmfExternalHeader {
+            width_hundredths_mm: 0,
+            height_hundredths_mm: 212,
+            reference_device_dpi_x: 96,
+            reference_device_dpi_y: 96,
+          }),
+          ..Default::default()
+        },
         ..RenderOptions::default()
       },
     );
@@ -18019,12 +18159,15 @@ mod tests {
       extract_metafile_bitmap_picture_with_options(&file.to_bytes().unwrap(), options).unwrap();
     assert_eq!((picture.bitmap.x, picture.bitmap.width), (-0.5, 2.0));
     let powerpoint = RenderOptions {
-      wmf_image_reference: Some(super::WmfImageReference {
-        device_pixels: [1000; 2],
-        device_millimeters: [100; 2],
-        fallback_units_per_inch: 254,
-        alpha_from_scratch_dc: false,
-      }),
+      wmf: WmfOptions {
+        image_reference: Some(super::WmfImageReference {
+          device_pixels: [1000; 2],
+          device_millimeters: [100; 2],
+          fallback_units_per_inch: 254,
+          alpha_from_scratch_dc: false,
+        }),
+        ..options.wmf
+      },
       ..options
     };
     let mut framed = file.clone();
@@ -18132,7 +18275,10 @@ mod tests {
       extract_metafile_bitmap_picture_with_options(
         &bytes,
         RenderOptions {
-          suppress_bitmap_layers: true,
+          lifted: LiftedLayers {
+            bitmaps: true,
+            ..options.lifted
+          },
           ..options
         }
       )
@@ -18246,7 +18392,10 @@ mod tests {
       extract_metafile_full_bitmap_with_options(
         &bytes,
         RenderOptions {
-          suppress_bitmap_layers: true,
+          lifted: LiftedLayers {
+            bitmaps: true,
+            ..Default::default()
+          },
           ..RenderOptions::default()
         }
       )
@@ -18280,7 +18429,10 @@ mod tests {
         &bytes,
         Some("image/x-wmf"),
         RenderOptions {
-          suppress_bitmap_layers,
+          lifted: LiftedLayers {
+            bitmaps: suppress_bitmap_layers,
+            ..Default::default()
+          },
           ..RenderOptions::default()
         },
       )
@@ -18311,7 +18463,10 @@ mod tests {
       Some(BinaryCoverage::ColorAndMask)
     );
     let word = RenderOptions {
-      wmf_conversion_profile: Some(wmf_conversion_test_profile()),
+      wmf: WmfOptions {
+        conversion_profile: Some(wmf_conversion_test_profile()),
+        ..Default::default()
+      },
       ..RenderOptions::default()
     };
     assert_eq!(
@@ -18341,8 +18496,11 @@ mod tests {
           RenderOptions {
             target_width_px: Some(800),
             target_height_px: Some(600),
-            playback_width_px: Some(vx),
-            playback_height_px: Some(vy),
+            device: PlaybackDevice {
+              width_px: Some(vx),
+              height_px: Some(vy),
+              ..Default::default()
+            },
             ..RenderOptions::default()
           },
           GdiTextSurface::Color,
@@ -18381,7 +18539,10 @@ mod tests {
         RenderOptions {
           target_width_px: Some(400),
           target_height_px: Some(100),
-          playback_width_px: Some(playback_width),
+          device: PlaybackDevice {
+            width_px: Some(playback_width),
+            ..Default::default()
+          },
           ..RenderOptions::default()
         },
         GdiTextSurface::Color,
@@ -18450,8 +18611,11 @@ mod tests {
       RenderOptions {
         target_width_px: Some(dimension("EMFSDK_DUMP_WIDTH")),
         target_height_px: Some(dimension("EMFSDK_DUMP_HEIGHT")),
-        font_smoothing_contrast: Some(1200),
         transparent_background: true,
+        device: PlaybackDevice {
+          font_smoothing_contrast: Some(1200),
+          ..Default::default()
+        },
         ..RenderOptions::default()
       },
     )
@@ -18509,7 +18673,10 @@ mod tests {
         RenderOptions {
           target_width_px: Some(300),
           target_height_px: Some(106),
-          playback_width_px: Some(189),
+          device: PlaybackDevice {
+            width_px: Some(189),
+            ..Default::default()
+          },
           ..RenderOptions::default()
         },
         GdiTextSurface::Color,
@@ -18718,7 +18885,10 @@ mod tests {
         let mut raster = WmfRenderState::new(
           &metafile,
           RenderOptions {
-            wmf_conversion_profile: Some(conversion),
+            wmf: WmfOptions {
+              conversion_profile: Some(conversion),
+              ..Default::default()
+            },
             ..RenderOptions::default()
           },
           GdiTextSurface::Color,
@@ -18799,12 +18969,15 @@ mod tests {
       let playback = super::wmf_image_playback(
         &metafile,
         RenderOptions {
-          wmf_image_reference: Some(super::WmfImageReference {
-            device_pixels: [3840, 2160],
-            device_millimeters: [697, 392],
-            fallback_units_per_inch: 139,
-            alpha_from_scratch_dc: false,
-          }),
+          wmf: WmfOptions {
+            image_reference: Some(super::WmfImageReference {
+              device_pixels: [3840, 2160],
+              device_millimeters: [697, 392],
+              fallback_units_per_inch: 139,
+              alpha_from_scratch_dc: false,
+            }),
+            ..Default::default()
+          },
           ..RenderOptions::default()
         },
         [1999, 1499],
@@ -18848,7 +19021,10 @@ mod tests {
         RenderOptions {
           target_width_px: Some(output.0),
           target_height_px: Some(output.1),
-          wmf_conversion_profile: Some(wmf_conversion_test_profile()),
+          wmf: WmfOptions {
+            conversion_profile: Some(wmf_conversion_test_profile()),
+            ..Default::default()
+          },
           ..RenderOptions::default()
         },
         GdiTextSurface::Color,
@@ -18906,13 +19082,16 @@ mod tests {
     let bytes = copy_bitmap_wmf();
     let metafile = WmfMetafileRef::from_bytes(&bytes).unwrap();
     let options = RenderOptions {
-      wmf_external_header: Some(WmfExternalHeader {
-        width_hundredths_mm: 2406,
-        height_hundredths_mm: 1337,
-        reference_device_dpi_x: 140,
-        reference_device_dpi_y: 140,
-      }),
-      wmf_conversion_profile: Some(wmf_conversion_test_profile()),
+      wmf: WmfOptions {
+        external_header: Some(WmfExternalHeader {
+          width_hundredths_mm: 2406,
+          height_hundredths_mm: 1337,
+          reference_device_dpi_x: 140,
+          reference_device_dpi_y: 140,
+        }),
+        conversion_profile: Some(wmf_conversion_test_profile()),
+        ..Default::default()
+      },
       ..RenderOptions::default()
     };
     assert_eq!(
@@ -18925,7 +19104,10 @@ mod tests {
         RenderOptions {
           target_width_px: Some(width),
           target_height_px: Some(height),
-          wmf_conversion_profile: conversion,
+          wmf: WmfOptions {
+            conversion_profile: conversion,
+            ..options.wmf
+          },
           ..options
         },
         GdiTextSurface::Color,
@@ -19107,7 +19289,10 @@ mod tests {
         bytes,
         Some("image/x-wmf"),
         RenderOptions {
-          suppress_bitmap_layers,
+          lifted: LiftedLayers {
+            bitmaps: suppress_bitmap_layers,
+            ..Default::default()
+          },
           ..RenderOptions::default()
         },
       )
@@ -19135,7 +19320,10 @@ mod tests {
         &bytes,
         Some("image/x-wmf"),
         RenderOptions {
-          suppress_bitmap_layers,
+          lifted: LiftedLayers {
+            bitmaps: suppress_bitmap_layers,
+            ..Default::default()
+          },
           ..RenderOptions::default()
         },
       )
@@ -19331,8 +19519,11 @@ mod tests {
     let options = RenderOptions {
       target_width_px: Some(32),
       target_height_px: Some(16),
-      playback_width_px: Some(24),
-      playback_height_px: Some(12),
+      device: PlaybackDevice {
+        width_px: Some(24),
+        height_px: Some(12),
+        ..Default::default()
+      },
       ..RenderOptions::default()
     };
     let direct = decode_metafile_as_raster_with_options(&emf, Some("image/x-emf"), options)
@@ -19367,12 +19558,15 @@ mod tests {
     let placeable = embedded_emf_test_bytes(placeable, true);
     let standard = embedded_emf_test_bytes(embedded_emf_test_wmf(&emf, 124), true);
     let external = RenderOptions {
-      wmf_external_header: Some(WmfExternalHeader {
-        width_hundredths_mm: 2540,
-        height_hundredths_mm: 1270,
-        reference_device_dpi_x: 32,
-        reference_device_dpi_y: 32,
-      }),
+      wmf: WmfOptions {
+        external_header: Some(WmfExternalHeader {
+          width_hundredths_mm: 2540,
+          height_hundredths_mm: 1270,
+          reference_device_dpi_x: 32,
+          reference_device_dpi_y: 32,
+        }),
+        ..Default::default()
+      },
       ..RenderOptions::default()
     };
     assert_eq!(
@@ -19566,8 +19760,11 @@ mod tests {
     assert!(extract_metafile_bitmap_layers(&bytes, Some("image/x-wmf")).is_empty());
 
     let options = RenderOptions {
-      suppress_text: true,
-      suppress_solid_pattern_rects: true,
+      lifted: LiftedLayers {
+        text: true,
+        solid_pattern_rects: true,
+        ..Default::default()
+      },
       ..RenderOptions::default()
     };
     let expected_scene =
@@ -19899,29 +20096,37 @@ mod tests {
         target_width_px: Some(100),
         target_height_px: Some(100),
         max_pixels: None,
-        font_smoothing_contrast: None,
-        playback_width_px: None,
-        playback_height_px: None,
-        text_playback_width_px: None,
-        text_playback_height_px: None,
-        monochrome_text_playback_width_px: None,
-        monochrome_text_playback_height_px: None,
         transparent_background: false,
         background_color: None,
         monochrome_dib_palette_override: None,
         filter_high_frequency_pattern_brushes: false,
-        suppress_text: false,
-        suppress_solid_pattern_rects: false,
-        suppress_bitmap_layers: false,
-        wmf_external_header: None,
-        wmf_ansi_code_page: None,
-        wmf_conversion_profile: None,
-        wmf_image_reference: None,
-        emf_text_advance_quantization: Default::default(),
-        word_emf_vector_pens: false,
-        word_emf_logical_font_metrics: false,
-        classic_emf_antialiasing: None,
-        office_emf_picture_frame: false,
+        device: PlaybackDevice {
+          font_smoothing_contrast: None,
+          width_px: None,
+          height_px: None,
+          text_width_px: None,
+          text_height_px: None,
+          monochrome_text_width_px: None,
+          monochrome_text_height_px: None,
+        },
+        lifted: LiftedLayers {
+          text: false,
+          solid_pattern_rects: false,
+          bitmaps: false,
+        },
+        wmf: WmfOptions {
+          external_header: None,
+          ansi_code_page: None,
+          conversion_profile: None,
+          image_reference: None,
+        },
+        office: OfficePlayback {
+          emf_text_advance_quantization: Default::default(),
+          word_vector_pens: false,
+          word_logical_font_metrics: false,
+          classic_emf_antialiasing: None,
+          picture_frame: false,
+        },
       },
     )
     .expect("minimal EMF bounds");
@@ -19950,29 +20155,37 @@ mod tests {
         target_width_px: Some(227),
         target_height_px: Some(225),
         max_pixels: None,
-        font_smoothing_contrast: None,
-        playback_width_px: None,
-        playback_height_px: None,
-        text_playback_width_px: None,
-        text_playback_height_px: None,
-        monochrome_text_playback_width_px: None,
-        monochrome_text_playback_height_px: None,
         transparent_background: false,
         background_color: None,
         monochrome_dib_palette_override: None,
         filter_high_frequency_pattern_brushes: false,
-        suppress_text: false,
-        suppress_solid_pattern_rects: false,
-        suppress_bitmap_layers: false,
-        wmf_external_header: None,
-        wmf_ansi_code_page: None,
-        wmf_conversion_profile: None,
-        wmf_image_reference: None,
-        emf_text_advance_quantization: Default::default(),
-        word_emf_vector_pens: false,
-        word_emf_logical_font_metrics: false,
-        classic_emf_antialiasing: None,
-        office_emf_picture_frame: false,
+        device: PlaybackDevice {
+          font_smoothing_contrast: None,
+          width_px: None,
+          height_px: None,
+          text_width_px: None,
+          text_height_px: None,
+          monochrome_text_width_px: None,
+          monochrome_text_height_px: None,
+        },
+        lifted: LiftedLayers {
+          text: false,
+          solid_pattern_rects: false,
+          bitmaps: false,
+        },
+        wmf: WmfOptions {
+          external_header: None,
+          ansi_code_page: None,
+          conversion_profile: None,
+          image_reference: None,
+        },
+        office: OfficePlayback {
+          emf_text_advance_quantization: Default::default(),
+          word_vector_pens: false,
+          word_logical_font_metrics: false,
+          classic_emf_antialiasing: None,
+          picture_frame: false,
+        },
       },
     )
     .expect("minimal EMF bounds");
@@ -20222,10 +20435,7 @@ mod tests {
       bitmap.bitmap_bits.extend([0, 255, 0, 255, 0, 0, 0, 0]);
       let scene = extract_office_emf_text_drawing(
         &metafile_with_records(vec![EmfRecordData::AlphaBlend(alpha).to_record().unwrap()]),
-        RenderOptions {
-          office_emf_picture_frame: true,
-          ..Default::default()
-        },
+        drawingml_picture_options(),
       )
       .unwrap();
       let [MetafileVectorDraw::Bitmap { picture, .. }] = scene.drawing.operations.as_slice() else {
@@ -20253,13 +20463,7 @@ mod tests {
         EmfRecord::new(18, mode.to_le_bytes().to_vec()),
         label,
       ]);
-      extract_office_emf_text_drawing(
-        &data,
-        RenderOptions {
-          office_emf_picture_frame: true,
-          ..Default::default()
-        },
-      )
+      extract_office_emf_text_drawing(&data, drawingml_picture_options())
     };
     let scene = picture(1, "\t").unwrap();
     assert!(scene.text.is_empty());
@@ -20274,10 +20478,7 @@ mod tests {
   #[test]
   fn ordered_picture_clip_preserves_a_dib_and_cancels_even_odd_figures() {
     use crate::emf::{EmrRegionMode, EmrSelectClipPath};
-    let options = RenderOptions {
-      office_emf_picture_frame: true,
-      ..Default::default()
-    };
+    let options = drawingml_picture_options();
     let picture = |copies, left| {
       let mut records = vec![EmfRecordData::BeginPath.to_record().unwrap()];
       for _ in 0..copies {
@@ -20595,13 +20796,7 @@ mod tests {
           label,
         ],
       );
-      extract_office_emf_text_drawing(
-        &data,
-        RenderOptions {
-          office_emf_picture_frame: true,
-          ..Default::default()
-        },
-      )
+      extract_office_emf_text_drawing(&data, drawingml_picture_options())
     };
     assert_eq!(drawing("\u{f0b7}").unwrap().text.len(), 1);
     assert!(drawing("٢").is_none());
@@ -20629,7 +20824,10 @@ mod tests {
       extract_office_emf_text_drawing(
         &data,
         RenderOptions {
-          office_emf_picture_frame: frame,
+          office: OfficePlayback {
+            picture_frame: frame,
+            ..Default::default()
+          },
           ..Default::default()
         },
       )
@@ -20682,6 +20880,120 @@ mod tests {
   }
 
   #[test]
+  fn decomposed_emf_plus_get_dc_realizes_a_zero_pen_as_one_recording_pixel() {
+    let stroke = |width: i32| {
+      let create_pen = [1, 0, width, 0, 0]
+        .into_iter()
+        .flat_map(i32::to_le_bytes)
+        .collect();
+      let mut data = metafile_with_header_bounds(
+        199,
+        119,
+        vec![
+          emf_plus_header_comment(true),
+          emf_plus_comment_record(vec![emf_plus_record(EmfPlusRecordData::GetDc)]),
+          EmfRecord::new(38, create_pen),
+          select_object_record(1),
+          move_to_ex_record(25, 10),
+          line_to_record(174, 10),
+          emf_plus_comment_record(vec![emf_plus_record(EmfPlusRecordData::Eof)]),
+        ],
+      );
+      for (offset, value) in [
+        (32, 5080i32),
+        (36, 3048),
+        (72, 1000),
+        (76, 1000),
+        (80, 254),
+        (84, 254),
+      ] {
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+      }
+      let mut options = RenderOptions::default();
+      options.lifted.text = true;
+      options.lifted.solid_pattern_rects = true;
+      options.office.word_vector_pens = true;
+      let drawing = extract_metafile_vector_drawing_with_options(&data, Some("image/emf"), options)
+        .unwrap()
+        .unwrap();
+      let [MetafileVectorDraw::Stroke { width, .. }] = drawing.operations.as_slice() else {
+        panic!()
+      };
+      width[0]
+    };
+    assert!((stroke(0) - 1.0 / 201.0).abs() < 1e-6);
+    assert_eq!(stroke(0), stroke(1));
+  }
+
+  #[test]
+  fn office_picture_distinguishes_hairlines_and_palette_conversion() {
+    let picture = |width, color, palette| {
+      let words = |values: &[i32]| values.iter().flat_map(|v| v.to_le_bytes()).collect();
+      let mut records = vec![
+        EmfRecord::new(38, words(&[1, 0, width, 0, 0])),
+        select_object_record(1),
+        EmfRecord::new(39, words(&[2, 0, color, 0])),
+        select_object_record(2),
+        EmfRecord::new(43, words(&[20, 25, 180, 95])),
+        EmfRecord::new(27, words(&[25, 10])),
+        line_to_record(174, 10),
+      ];
+      // PowerPoint uses the default palette even when a different palette
+      // is created after drawing and never selected.
+      if palette {
+        records.push(EmfRecord::new(49, words(&[3, 0x20300, 0, 0xff00])));
+      }
+      let mut data = metafile_with_header_bounds(199, 119, records);
+      for (offset, value) in [
+        (32, 5080i32),
+        (36, 3048),
+        (72, 1000),
+        (76, 1000),
+        (80, 254),
+        (84, 254),
+      ] {
+        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+      }
+      let view = super::EmfPicture::from_bytes(&data).unwrap();
+      let drawing = view
+        .office_drawing(RenderOptions::default())
+        .unwrap()
+        .unwrap();
+      let MetafileVectorDraw::Fill { fill, .. } = &drawing.operations[0] else {
+        panic!()
+      };
+      let MetafileVectorDraw::Stroke {
+        width,
+        line_cap,
+        subpaths,
+        ..
+      } = drawing.operations.last().unwrap()
+      else {
+        panic!()
+      };
+      (
+        fill.color,
+        fill.subpaths[0][0].x,
+        width[0] * 144.0,
+        *line_cap,
+        subpaths[0][0].x,
+      )
+    };
+    let direct = picture(1, 0x01000001, false);
+    assert_eq!(direct.0, [1, 0, 0]);
+    assert!((direct.1 - 20.0 / 201.0).abs() < 1e-6);
+    assert!((direct.2 - 144.0 / 201.0).abs() < 1e-5);
+    assert!((picture(0, 0, false).2 - 0.14).abs() < 1e-5);
+    let converted = picture(1, 0x01000001, true);
+    assert_eq!(converted.0, [128, 0, 0]);
+    assert!((converted.1 - 20.0 / 200.0).abs() < 1e-6);
+    assert_eq!(converted.3, super::MetafileVectorLineCap::Square);
+    assert!((converted.4 - 25.5 / 200.0).abs() < 1e-6);
+    assert_eq!(picture(1, 0x02000001, true).0, [1, 0, 0]);
+    assert_eq!(picture(1, 0x01000014, true).0, [20, 0, 0]);
+  }
+
+  #[test]
   fn ordered_emf_ellipse_ignores_logpen_width_y() {
     let words = |values: &[i32]| values.iter().flat_map(|v| v.to_le_bytes()).collect();
     let picture = |y, word_emf_vector_pens| {
@@ -20708,7 +21020,10 @@ mod tests {
       extract_office_emf_text_drawing(
         &data,
         RenderOptions {
-          word_emf_vector_pens,
+          office: OfficePlayback {
+            word_vector_pens: word_emf_vector_pens,
+            ..Default::default()
+          },
           ..Default::default()
         },
       )
@@ -20780,7 +21095,10 @@ mod tests {
           &metafile,
           Some("image/emf"),
           RenderOptions {
-            word_emf_vector_pens: true,
+            office: OfficePlayback {
+              word_vector_pens: true,
+              ..Default::default()
+            },
             ..RenderOptions::default()
           },
         )
@@ -20862,10 +21180,7 @@ mod tests {
       extract_metafile_vector_scene_with_options(
         &metafile,
         Some("image/x-emf"),
-        RenderOptions {
-          suppress_solid_pattern_rects: true,
-          ..RenderOptions::default()
-        },
+        lift_solid_rects(),
       )
       .unwrap(),
       Some(MetafileVectorScene::default()),
@@ -20898,10 +21213,7 @@ mod tests {
         extract_metafile_vector_scene_with_options(
           &counterexample,
           Some("image/x-emf"),
-          RenderOptions {
-            suppress_solid_pattern_rects: true,
-            ..RenderOptions::default()
-          },
+          lift_solid_rects(),
         )
         .unwrap(),
         None,
@@ -21417,7 +21729,10 @@ mod tests {
         super::extract_metafile_bitmap_picture_with_options(
           &data,
           RenderOptions {
-            suppress_bitmap_layers: true,
+            lifted: LiftedLayers {
+              bitmaps: true,
+              ..Default::default()
+            },
             ..RenderOptions::default()
           }
         )
@@ -21889,7 +22204,10 @@ mod tests {
         &emf,
         Some("image/x-emf"),
         RenderOptions {
-          suppress_solid_pattern_rects,
+          lifted: LiftedLayers {
+            solid_pattern_rects: suppress_solid_pattern_rects,
+            ..Default::default()
+          },
           ..RenderOptions::default()
         },
       )
@@ -21923,16 +22241,10 @@ mod tests {
     assert!(extract_metafile_solid_rects(&patterned, Some("image/x-emf")).is_empty());
     assert!(extract_metafile_solid_rects(&other_rop, Some("image/x-emf")).is_empty());
 
-    let decoded = decode_metafile_as_raster_with_options(
-      &patterned,
-      Some("image/x-emf"),
-      RenderOptions {
-        suppress_solid_pattern_rects: true,
-        ..RenderOptions::default()
-      },
-    )
-    .unwrap()
-    .unwrap();
+    let decoded =
+      decode_metafile_as_raster_with_options(&patterned, Some("image/x-emf"), lift_solid_rects())
+        .unwrap()
+        .unwrap();
     let image = image::load_from_memory(&decoded.data).unwrap().to_rgb8();
     assert_eq!(image.get_pixel(0, 0).0, [255, 0, 0]);
   }
@@ -23490,7 +23802,10 @@ mod tests {
         target_width_px: Some(280),
         target_height_px: Some(32),
         background_color: Some([13, 11, 12]),
-        font_smoothing_contrast: Some(1200),
+        device: PlaybackDevice {
+          font_smoothing_contrast: Some(1200),
+          ..Default::default()
+        },
         ..RenderOptions::default()
       },
       GdiTextSurface::Color,

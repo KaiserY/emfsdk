@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use thiserror::Error;
@@ -9,7 +10,10 @@ pub enum Error {
   #[error("I/O error: {0}")]
   Io(#[from] std::io::Error),
   #[error("invalid metafile data at offset {offset}: {message}")]
-  InvalidData { offset: u64, message: String },
+  InvalidData {
+    offset: u64,
+    message: Cow<'static, str>,
+  },
   #[error("unsupported metafile format")]
   UnsupportedFormat,
   #[error("string encoding error for {encoding}: {message}")]
@@ -17,7 +21,7 @@ pub enum Error {
 }
 
 impl Error {
-  pub fn invalid(offset: u64, message: impl Into<String>) -> Self {
+  pub fn invalid(offset: u64, message: impl Into<Cow<'static, str>>) -> Self {
     Self::InvalidData {
       offset,
       message: message.into(),

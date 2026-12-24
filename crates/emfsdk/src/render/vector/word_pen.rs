@@ -41,7 +41,7 @@ impl State {
   }
 }
 
-pub(super) fn classic_pen(value: &EmrCreatePen) -> VectorPen {
+pub(super) fn classic_pen(value: &EmrCreatePen, emf_plus_dc: bool) -> VectorPen {
   if value.pen_line_style_kind() == Some(EmrPenLineStyle::Null) {
     return VectorPen::Null;
   }
@@ -49,8 +49,12 @@ pub(super) fn classic_pen(value: &EmrCreatePen) -> VectorPen {
     return VectorPen::Unsupported;
   }
   let color = color(value.color);
-  let width = value.width.x.unsigned_abs().max(1);
-  if width == 1 {
+  // Preserve the authored zero through mapping. It takes the fixed-output
+  // minimum, whereas a one-unit pen scales with the recording device.
+  let width = value.width.x.unsigned_abs();
+  // EMF+ replays classic pens through a device context. A zero-width
+  // cosmetic pen there still covers one pixel of the recording DC.
+  if width == 1 || (emf_plus_dc && width == 0) {
     VectorPen::SolidCosmetic(color)
   } else {
     VectorPen::Word(Pen {

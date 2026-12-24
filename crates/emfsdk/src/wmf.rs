@@ -1029,7 +1029,7 @@ impl std::iter::FusedIterator for WmfRecords<'_> {}
 pub struct WmfMetafileRef<'a> {
   pub placeable_header: Option<WmfPlaceableHeader>,
   pub header: WmfHeader,
-  records_bytes: &'a [u8],
+  standard_bytes: &'a [u8],
   trailing_data: &'a [u8],
   record_count: usize,
 }
@@ -1048,7 +1048,7 @@ impl<'a> WmfMetafileRef<'a> {
     Ok(Self {
       placeable_header,
       header,
-      records_bytes: &bytes[records_start..records_end],
+      standard_bytes: &bytes[records_start - WMF_HEADER_SIZE..records_end],
       trailing_data: &bytes[records_end..],
       record_count,
     })
@@ -1056,7 +1056,7 @@ impl<'a> WmfMetafileRef<'a> {
 
   pub fn records(&self) -> WmfRecords<'a> {
     WmfRecords {
-      bytes: self.records_bytes,
+      bytes: &self.standard_bytes[WMF_HEADER_SIZE..],
       offset: 0,
       remaining: self.record_count,
     }
@@ -1187,6 +1187,23 @@ impl WmfMetafile {
 
   pub fn computed_number_of_objects(&self) -> Result<u16> {
     count_wmf_object_creation_records(&self.records)
+  }
+
+  /// Recompute sizes in WORDs, object count and the optional placeable
+  /// checksum. Failed computations leave both headers unchanged.
+  pub fn refresh_header_metrics(&mut self) -> Result<()> {
+    let header = WmfHeader {
+      file_size_words: self.computed_file_size_words()?,
+      max_record_words: self.computed_max_record_words()?,
+      number_of_objects: self.computed_number_of_objects()?,
+      ..self.header
+    };
+    validate_wmf_object_table_references(header.number_of_objects, &self.records)?;
+    self.header = header;
+    if let Some(placeable) = self.placeable_header.as_mut() {
+      placeable.refresh_checksum();
+    }
+    Ok(())
   }
 
   pub fn validate_header_metrics(&self) -> Result<()> {
@@ -1453,7 +1470,8 @@ pub enum WmfRecordData<'a> {
   Eof(WmfEofRecord),
   RealizePalette,
   SaveDc,
-  SetRelabs,
+  /// Reserved record. Some producers still store a mode WORD here.
+  SetRelabs(&'a [u8]),
   SetBkMode(WmfU16Record),
   SetMapMode(WmfU16Record),
   SetRop2(WmfU16Record),
@@ -1526,6 +1544,8 @@ pub enum WmfRecordData<'a> {
 impl<'a> WmfRecordData<'a> {
   pub fn validate_strict(&self) -> Result<()> {
     match self {
+      Self::SetRelabs(data) => ensure_no_data(data, "META_SETRELABS"),
+      Self::Escape(escape) => validate_escape_record(escape),
       Self::Eof(value) => ensure_empty_trailing_data(&value.trailing_data, "META_EOF"),
       Self::SetBkColor(value) | Self::SetTextColor(value) => value.color.validate_strict(),
       Self::SetTextAlign(value) => validate_wmf_set_text_align_strict(value),
@@ -1576,10 +1596,7 @@ impl<'a> WmfRecordData<'a> {
         ensure_no_data(data, "META_SAVEDC")?;
         Self::SaveDc
       }
-      Some(WmfRecordFunction::SetRelabs) => {
-        ensure_no_data(data, "META_SETRELABS")?;
-        Self::SetRelabs
-      }
+      Some(WmfRecordFunction::SetRelabs) => Self::SetRelabs(data),
       Some(WmfRecordFunction::SetBkMode) => {
         let value = WmfU16Record::read_data(data)?;
         validate_wmf_set_bk_mode(&value)?;
@@ -1790,7 +1807,7 @@ impl<'a> WmfRecordData<'a> {
       Self::Eof(value) => WmfRecord::new(WmfRecordFunction::Eof.raw(), value.trailing_data.clone()),
       Self::RealizePalette => no_data_record(WmfRecordFunction::RealizePalette),
       Self::SaveDc => no_data_record(WmfRecordFunction::SaveDc),
-      Self::SetRelabs => no_data_record(WmfRecordFunction::SetRelabs),
+      Self::SetRelabs(data) => WmfRecord::new(WmfRecordFunction::SetRelabs.raw(), data.to_vec()),
       Self::SetBkMode(value) => {
         validate_wmf_set_bk_mode(value)?;
         u16_record(WmfRecordFunction::SetBkMode, value)?
@@ -3830,9 +3847,10 @@ pub enum WmfEscapeData<'a> {
   SetMiterLimit {
     miter_limit: i32,
   },
+  PostScriptIgnore(bool),
   ClipToPath {
     clip_function: u16,
-    reserved: u16,
+    reserved: Option<u16>,
   },
   GetPsFeatureSetting {
     feature_setting: i32,
@@ -4016,7 +4034,11 @@ impl WmfEnhancedMetafileAssembler {
 // segment. The caller can retain WMF playback when this optional stream fails.
 #[cfg(feature = "render")]
 pub(crate) fn embedded_enhanced_metafile(data: &[u8]) -> Result<Option<WmfEnhancedMetafile>> {
-  let metafile = WmfMetafileRef::from_bytes(data)?;
+  embedded_emf(WmfMetafileRef::from_bytes(data)?)
+}
+
+#[cfg(feature = "render")]
+pub(crate) fn embedded_emf(metafile: WmfMetafileRef<'_>) -> Result<Option<WmfEnhancedMetafile>> {
   let mut records = metafile.records().enumerate();
   let mut first = None;
   for (index, record) in records.by_ref() {
@@ -4047,7 +4069,7 @@ pub(crate) fn embedded_enhanced_metafile(data: &[u8]) -> Result<Option<WmfEnhanc
   // An embedded stream and its chunk count cannot exceed their container.
   // Check before the incremental assembler reserves its declared capacity.
   if comment_record_count as usize > metafile.record_count()
-    || enhanced_metafile_data_size as usize > data.len()
+    || enhanced_metafile_data_size as usize > metafile.standard_bytes.len()
   {
     return Err(Error::invalid(
       0,
@@ -4092,13 +4114,7 @@ pub(crate) fn embedded_enhanced_metafile(data: &[u8]) -> Result<Option<WmfEnhanc
   // test covers the writer convention and its extractor validates the sum.
   // This is distinct from MS-WMF 2.3.6.25's one's-complement EMF XOR; accept
   // either validated convention without weakening the public strict assembler.
-  let start = if metafile.placeable_header.is_some() {
-    PLACEABLE_HEADER_SIZE
-  } else {
-    0
-  };
-  let end = data.len() - metafile.trailing_data().len();
-  let standard_wmf = &data[start..end];
+  let standard_wmf = metafile.standard_bytes;
   let word_sum = standard_wmf
     .as_chunks::<2>()
     .0
@@ -4145,6 +4161,7 @@ impl WmfEscapeData<'_> {
       Self::SetLineCap { .. } => WmfMetafileEscape::SetLineCap,
       Self::SetLineJoin { .. } => WmfMetafileEscape::SetLineJoin,
       Self::SetMiterLimit { .. } => WmfMetafileEscape::SetMiterLimit,
+      Self::PostScriptIgnore(_) => WmfMetafileEscape::PostScriptIgnore,
       Self::ClipToPath { .. } => WmfMetafileEscape::ClipToPath,
       Self::GetPsFeatureSetting { .. } => WmfMetafileEscape::GetPsFeatureSetting,
       Self::PostScriptInjection { .. } => WmfMetafileEscape::PostScriptInjection,
@@ -4280,12 +4297,15 @@ impl WmfEscapeData<'_> {
       Self::SetLineCap { cap } => writer.write_i32(*cap)?,
       Self::SetLineJoin { join } => writer.write_i32(*join)?,
       Self::SetMiterLimit { miter_limit } => writer.write_i32(*miter_limit)?,
+      Self::PostScriptIgnore(ignore) => writer.write_u16(u16::from(*ignore))?,
       Self::ClipToPath {
         clip_function,
         reserved,
       } => {
         writer.write_u16(*clip_function)?;
-        writer.write_u16(*reserved)?;
+        if let Some(word) = reserved {
+          writer.write_u16(*word)?;
+        }
       }
       Self::GetPsFeatureSetting { feature_setting } => {
         writer.write_i32(*feature_setting)?;
@@ -4335,6 +4355,24 @@ impl WmfEscapeData<'_> {
 }
 
 impl WmfEscapeRecord {
+  /// Some GDI producers use the original printer escape layouts in WMF.
+  /// Retain those layouts without relaxing the MS-WMF conformance checks.
+  fn validate_payload(&self) -> Result<()> {
+    match (self.escape_kind(), self.escape_data.as_slice()) {
+      (Some(WmfMetafileEscape::PostScriptIgnore), [0 | 1, 0])
+      | (Some(WmfMetafileEscape::ClipToPath), [0..=2, 0])
+      | (Some(WmfMetafileEscape::EndPath), [_, ..]) => validate_escape_record_padding(self),
+      _ => validate_escape_record(self),
+    }
+  }
+
+  pub fn post_script_ignore(&self) -> Option<bool> {
+    match (self.escape_kind(), self.escape_data.as_slice()) {
+      (Some(WmfMetafileEscape::PostScriptIgnore), [value @ (0 | 1), 0]) => Some(*value != 0),
+      _ => None,
+    }
+  }
+
   fn read_data(data: &[u8]) -> Result<Self> {
     if data.len() < 4 {
       return Err(Error::invalid(0, "META_ESCAPE record is too short"));
@@ -4355,12 +4393,12 @@ impl WmfEscapeRecord {
       escape_data,
       padding,
     };
-    validate_escape_record(&value)?;
+    value.validate_payload()?;
     Ok(value)
   }
 
   fn write_data(&self) -> Result<Vec<u8>> {
-    validate_escape_record(self)?;
+    self.validate_payload()?;
     if self.escape_data.len() > u16::MAX as usize {
       return Err(Error::invalid(0, "META_ESCAPE data is too large"));
     }
@@ -4405,14 +4443,17 @@ impl WmfEscapeRecord {
   }
 
   pub fn typed_data(&self) -> Result<WmfEscapeData<'_>> {
-    validate_escape_record(self)?;
+    self.validate_payload()?;
     let escape = self.escape_kind().ok_or_else(|| {
       Error::invalid(
         0,
         "META_ESCAPE EscapeFunction is not a valid MetafileEscape",
       )
     })?;
-    if is_no_data_escape(escape) {
+    if let Some(ignore) = self.post_script_ignore() {
+      return Ok(WmfEscapeData::PostScriptIgnore(ignore));
+    }
+    if is_no_data_escape(escape) && self.escape_data.is_empty() {
       return Ok(WmfEscapeData::NoData { escape });
     }
     Ok(match escape {
@@ -4502,8 +4543,7 @@ impl WmfEscapeRecord {
       WmfMetafileEscape::ClipToPath => {
         let clip_function = read_escape_u16(&self.escape_data)
           .ok_or_else(|| Error::invalid(0, "CLIP_TO_PATH ClipFunction missing"))?;
-        let reserved = read_escape_u16(&self.escape_data[2..])
-          .ok_or_else(|| Error::invalid(0, "CLIP_TO_PATH Reserved1 missing"))?;
+        let reserved = read_escape_u16(&self.escape_data[2..]);
         WmfEscapeData::ClipToPath {
           clip_function,
           reserved,
@@ -4547,7 +4587,7 @@ impl WmfEscapeRecord {
     if value.padding.is_empty() && !value.escape_data.len().is_multiple_of(2) {
       value.padding.push(0);
     }
-    validate_escape_record(&value)?;
+    value.validate_payload()?;
     Ok(value)
   }
 }
@@ -6147,6 +6187,60 @@ mod tests {
   }
 
   #[test]
+  fn printer_escape_extensions_preserve_wire_layout_and_report_nonconformance() {
+    for (kind, bytes) in [
+      (WmfMetafileEscape::PostScriptIgnore, vec![1, 0]),
+      (WmfMetafileEscape::ClipToPath, vec![2, 0]),
+      (WmfMetafileEscape::EndPath, vec![0; 26]),
+    ] {
+      let value = WmfEscapeRecord {
+        escape_function: kind.raw(),
+        escape_data: bytes,
+        padding: vec![],
+      };
+      let parsed = value.typed_data().unwrap();
+      match kind {
+        WmfMetafileEscape::PostScriptIgnore => {
+          assert_eq!(parsed, WmfEscapeData::PostScriptIgnore(true))
+        }
+        WmfMetafileEscape::ClipToPath => assert_eq!(
+          parsed.post_script_clipping_kind(),
+          Some(WmfPostScriptClipping::Inclusive)
+        ),
+        _ => assert!(matches!(parsed, WmfEscapeData::Raw { data, .. } if data.len()==26)),
+      }
+      let reconstructed = WmfEscapeRecord::from_typed_data(parsed, vec![]).unwrap();
+      assert_eq!(reconstructed, value);
+      let wire = WmfRecordData::Escape(value).to_record().unwrap();
+      assert_eq!(wire.rebuild_typed().unwrap(), wire);
+      assert!(wire.parse_data().unwrap().validate_strict().is_err());
+    }
+  }
+
+  #[test]
+  fn explicit_header_update_is_atomic_and_tracks_placeable_offsets() {
+    let mut file = WmfMetafile::from_bytes(&minimal_wmf()).unwrap();
+    file.placeable_header = Some(test_placeable_header());
+    file.placeable_header.as_mut().unwrap().left = 8;
+    file.records.insert(
+      0,
+      WmfRecord::new(WmfRecordFunction::SetRelabs.raw(), vec![1, 0]),
+    );
+    assert!(file.validate_header_metrics().is_err());
+    file.refresh_header_metrics().unwrap();
+    file.validate_header_metrics().unwrap();
+    file.placeable_header.unwrap().validate().unwrap();
+    let validation = crate::Metafile::Wmf(file.clone()).validate();
+    assert_eq!(validation.len(), 1);
+    assert_eq!(validation[0].offset, 40);
+    assert_eq!(validation[0].kind, crate::ValidationErrorKind::InvalidField);
+    file.records[0].data.push(0);
+    let before = file.clone();
+    assert!(file.refresh_header_metrics().is_err());
+    assert_eq!(file, before);
+  }
+
+  #[test]
   fn wmf_roundtrip_preserves_bytes() {
     let bytes = minimal_wmf();
     let metafile = WmfMetafile::from_bytes(&bytes).unwrap();
@@ -6542,7 +6636,7 @@ mod tests {
     ));
     let set_relabs = WmfRecord::new(WmfRecordFunction::SetRelabs.raw(), Vec::new());
     let parsed = set_relabs.parse_data().unwrap();
-    assert_eq!(parsed, WmfRecordData::SetRelabs);
+    assert_eq!(parsed, WmfRecordData::SetRelabs(&[]));
     assert_eq!(parsed.to_record().unwrap(), set_relabs);
   }
 
@@ -7239,7 +7333,7 @@ mod tests {
       typed,
       WmfEscapeData::ClipToPath {
         clip_function: WmfPostScriptClipping::Inclusive.raw(),
-        reserved: 0,
+        reserved: Some(0),
       }
     );
     assert_eq!(parsed.to_record().unwrap(), clip);

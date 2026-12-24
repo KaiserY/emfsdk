@@ -46,16 +46,22 @@ Top-level `write_to` methods accept any `std::io::Write`; output does not need
 to implement `Seek`. Use `to_bytes` only when an in-memory file image is
 required.
 
-## Compatibility
+## Editing and validation
 
-`Metafile::from_bytes` is compatibility-first. Producer-specific reserved
-values and bounded extensions are preserved and reported by
-`compatibility_diagnostics`.
+`Metafile::from_bytes` checks framing and preserves unknown records, reserved
+values and bounded extensions. Call `refresh_header_metrics()` after editing
+records to update derived sizes and counts and the placeable WMF checksum.
+Writing leaves the header unchanged unless you request this update.
 
-Use `Metafile::from_bytes_strict` or `validate_strict` when every known field
-must conform to the Microsoft specifications. Unknown record types remain an
-explicit raw fallback; malformed known records are not silently accepted as
-typed data.
+Call `validate()` to collect conformance issues. Each issue includes its
+category, file or record location, byte offset in the current layout and
+underlying error. Use `visit_validation_errors` to count issues without a
+report or return `ControlFlow::Break(())` at the first error.
+
+In 0.4 these checks replace the top-level strict reader and compatibility
+diagnostics. Unknown records remain opaque. To audit typed reconstruction,
+compare each `rebuild_typed()` result with its source record separately.
+Validation does not reserialize the input.
 
 ## Rendering
 
@@ -87,6 +93,15 @@ Vello CPU rasterizes paths. Fontique and Skrifa handle font selection and
 outlines. A metafile containing a single image may return the original PNG
 or JPEG bytes. Use `extract_metafile_vector_scene` or
 `extract_metafile_text_runs` to inspect supported drawing operations.
+
+Reuse `EmfPicture::from_bytes` when trying multiple representations of one
+EMF. Its borrowed view shares the framing scan and recording properties across
+Office drawing, fill and bitmap extraction. A missing drawing means the host
+should try another representation.
+
+`RenderOptions` keeps output size, budget and background at the top level.
+Use `device` for playback and text extents, `lifted` for layers painted by the
+host, `wmf` for import settings and `office` for fixed-output conventions.
 
 The crate uses Rust 2024 and requires Rust 1.96 or later.
 

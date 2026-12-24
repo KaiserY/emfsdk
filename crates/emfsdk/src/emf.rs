@@ -813,12 +813,21 @@ pub struct EmfMetafileRef<'a> {
 
 impl<'a> EmfMetafileRef<'a> {
   pub fn from_bytes(bytes: &'a [u8]) -> Result<Self> {
-    let (records_end, record_count) = scan_emf_records(bytes)?;
+    Self::inspect(bytes, |_| {})
+  }
+
+  pub(crate) fn inspect(bytes: &'a [u8], visit: impl FnMut(EmfRecordRef<'a>)) -> Result<Self> {
+    let (records_end, record_count) = scan_emf_records(bytes, visit)?;
     Ok(Self {
       records_bytes: &bytes[..records_end],
       trailing_data: &bytes[records_end..],
       record_count,
     })
+  }
+
+  /// Encoded records through EMR_EOF, excluding any trailing bytes.
+  pub fn record_bytes(&self) -> &'a [u8] {
+    self.records_bytes
   }
 
   pub fn records(&self) -> EmfRecords<'a> {
@@ -852,7 +861,10 @@ impl<'a> EmfMetafileRef<'a> {
   }
 }
 
-fn scan_emf_records(bytes: &[u8]) -> Result<(usize, usize)> {
+fn scan_emf_records<'a>(
+  bytes: &'a [u8],
+  mut visit: impl FnMut(EmfRecordRef<'a>),
+) -> Result<(usize, usize)> {
   let mut offset = 0usize;
   let mut record_count = 0usize;
   let mut first_record_type = None;
@@ -883,6 +895,10 @@ fn scan_emf_records(bytes: &[u8]) -> Result<(usize, usize)> {
         "EMF record extends past end of file",
       ));
     }
+    visit(EmfRecordRef {
+      record_type,
+      data: &bytes[offset + 8..end],
+    });
     first_record_type.get_or_insert(record_type);
     record_count += 1;
     offset = end;
@@ -954,12 +970,33 @@ impl EmfMetafile {
     Ok(self.records.len() as u32)
   }
 
-  pub fn validate_header_metrics(&self) -> Result<()> {
-    let header = self
+  /// Update sizes after editing. Keep any spare handle slots, including
+  /// those needed by opaque records, and preserve the original header layout.
+  pub fn refresh_header_metrics(&mut self) -> Result<()> {
+    let mut header = self.parsed_header()?;
+    header.bytes = self.computed_bytes()?;
+    header.records = self.computed_record_count()?;
+    let index = max_emf_created_object_index(&self.records)?
+      .max(max_emf_referenced_object_index(&self.records)?);
+    let slots = u16::try_from(index)
+      .ok()
+      .and_then(|i| i.checked_add(1))
+      .ok_or_else(|| Error::invalid(0, "EMF handle table exceeds u16::MAX"))?;
+    header.handles = header.handles.max(slots);
+    self.records[0].data = header.to_record_data()?;
+    Ok(())
+  }
+
+  fn parsed_header(&self) -> Result<EmfHeader> {
+    self
       .header()
       .ok_or_else(|| Error::invalid(0, "EMF metafile must start with EMR_HEADER"))?
       .as_header()?
-      .ok_or_else(|| Error::invalid(0, "EMF metafile must start with EMR_HEADER"))?;
+      .ok_or_else(|| Error::invalid(0, "EMF metafile must start with EMR_HEADER"))
+  }
+
+  pub fn validate_header_metrics(&self) -> Result<()> {
+    let header = self.parsed_header()?;
     let bytes = self.computed_bytes()?;
     if header.bytes != bytes {
       return Err(Error::invalid(0, "EMR_HEADER Bytes does not match records"));
@@ -1185,7 +1222,11 @@ fn read_emf_record_u32_at(record: &EmfRecord, offset: usize, name: &str) -> Resu
 fn validate_emf_comment_groups(records: &[EmfRecord]) -> Result<()> {
   let mut depth = 0usize;
   for record in records {
-    if record.record_type != EMR_COMMENT {
+    // Only public comments can bracket a group. Do not parse a nested
+    // EMF+ stream a second time or report a payload error as a group error.
+    if record.record_type != EMR_COMMENT
+      || record.data.get(4..8) != Some(EMR_COMMENT_PUBLIC.to_le_bytes().as_slice())
+    {
       continue;
     }
     match record.parse_data()? {
@@ -10319,6 +10360,44 @@ mod tests {
   }
 
   #[test]
+  fn editing_updates_header_only_on_request_and_locates_invalid_records() {
+    let mut file = EmfMetafile::from_bytes(&minimal_emf()).unwrap();
+    let original = file.records[0].clone();
+    file.records.insert(
+      1,
+      EmfRecord::new(EmfRecordType::CreatePen.raw(), 7u32.to_le_bytes().to_vec()),
+    );
+    assert_eq!(file.records[0], original);
+    assert!(file.validate_header_metrics().is_err());
+    file.refresh_header_metrics().unwrap();
+    assert_eq!(file.parsed_header().unwrap().handles, 8);
+    file.validate_header_metrics().unwrap();
+    let bytes = file.to_bytes().unwrap();
+    let mut seen = 0;
+    let stopped = crate::Metafile::from_bytes(&bytes)
+      .unwrap()
+      .visit_validation_errors(|issue| {
+        seen += 1;
+        assert_eq!(issue.offset, 88);
+        assert_eq!(issue.kind, crate::ValidationErrorKind::InvalidRecord);
+        assert!(matches!(
+          issue.location,
+          crate::ValidationLocation::Emf {
+            index: 1,
+            record_type: 38
+          }
+        ));
+        std::ops::ControlFlow::Break(())
+      });
+    assert_eq!(seen, 1);
+    assert!(stopped.is_break());
+    file.records[1].data.clear();
+    let before = file.clone();
+    assert!(file.refresh_header_metrics().is_err());
+    assert_eq!(file, before);
+  }
+
+  #[test]
   fn parses_typed_emf_header() {
     let metafile = EmfMetafile::from_bytes(&minimal_emf()).unwrap();
     let header = metafile.header().unwrap().as_header().unwrap().unwrap();
@@ -14988,6 +15067,50 @@ mod tests {
       data
     });
     assert!(oversized_data_size_record.parse_data().is_err());
+  }
+
+  #[test]
+  fn validation_tracks_nested_record_boundaries_after_edits() {
+    use crate::{Metafile, ValidationErrorKind, ValidationLocation};
+    let mut file = EmfMetafile::from_bytes(&minimal_emf()).unwrap();
+    let get_dc = crate::emfplus::EmfPlusRecordType::GetDc.raw();
+    // Two framed children. The second has an illegal extra data word.
+    let data = [
+      32,
+      EMR_COMMENT_EMFPLUS,
+      u32::from(get_dc),
+      12,
+      0,
+      u32::from(get_dc),
+      16,
+      4,
+      1,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect();
+    file.records.insert(1, EmfRecord::new(EMR_COMMENT, data));
+    for index in [1, 2] {
+      let errors = Metafile::Emf(file.clone()).validate();
+      let nested: Vec<_> = errors
+        .iter()
+        .filter(|item| matches!(item.location, ValidationLocation::EmfPlus { .. }))
+        .collect();
+      let [error] = nested.as_slice() else {
+        panic!("{errors:?}")
+      };
+      assert_eq!(error.kind, ValidationErrorKind::InvalidRecord);
+      assert_eq!(
+        error.location,
+        ValidationLocation::EmfPlus {
+          comment_index: index,
+          index: 1,
+          record_type: get_dc
+        }
+      );
+      assert_eq!(error.offset, 88 + 16 + 12 + 12 * (index as u64 - 1));
+      file.records.insert(1, EmfRecord::new(0xffff, vec![0; 4]));
+    }
   }
 
   #[test]

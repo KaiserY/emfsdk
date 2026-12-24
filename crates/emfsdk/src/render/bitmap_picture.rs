@@ -31,96 +31,100 @@ pub fn extract_powerpoint_emf_bitmap_picture(
   data: &[u8],
   options: RenderOptions,
 ) -> Option<MetafileBitmapPicture> {
-  use crate::emf::{EmfRecordType, EmrMapMode};
-  use crate::types::PointL;
+  if !is_emf(data) {
+    return None;
+  }
+  super::EmfPicture::from_bytes(data)
+    .ok()?
+    .powerpoint_bitmap(options)
+}
 
-  if !is_emf(data)
-    || options.suppress_bitmap_layers
-    || options.monochrome_dib_palette_override.is_some()
-  {
-    return None;
-  }
-  let file = EmfMetafileRef::from_bytes(data).ok()?;
-  if !file
-    .records()
-    .any(|r| r.record_kind() == Some(EmfRecordType::StretchDiBits))
-  {
-    return None;
-  }
-  let mut extents = super::emf_mapping::Extents {
-    mode: EmrMapMode::Text,
-    window: [1; 2],
-    viewport: [1; 2],
-  };
-  let mut window = PointL::default();
-  let mut viewport = PointL::default();
-  let mut bitmap = None;
-  for record in file.records() {
-    if record.emf_plus_payload().is_some() {
+impl super::EmfPicture<'_> {
+  /// Extract a single SRCCOPY picture, preserving the original source samples.
+  pub fn powerpoint_bitmap(self, options: RenderOptions) -> Option<MetafileBitmapPicture> {
+    use crate::emf::EmrMapMode;
+    use crate::types::PointL;
+    if !self.content.has_stretch_dib
+      || self.has_emf_plus()
+      || options.lifted.bitmaps
+      || options.monochrome_dib_palette_override.is_some()
+    {
       return None;
     }
-    match record.parse_data().ok()? {
-      EmfRecordData::SetMapMode(_)
-      | EmfRecordData::SetWindowExtEx(_)
-      | EmfRecordData::SetViewportExtEx(_)
-      | EmfRecordData::ScaleWindowExtEx(_)
-      | EmfRecordData::ScaleViewportExtEx(_) => {
-        extents = extents.record_payload(data, record.record_type, record.data);
+    let file = self.file;
+    let data = file.record_bytes();
+    let mut extents = super::emf_mapping::Extents {
+      mode: EmrMapMode::Text,
+      window: [1; 2],
+      viewport: [1; 2],
+    };
+    let mut window = PointL::default();
+    let mut viewport = PointL::default();
+    let mut bitmap = None;
+    for record in file.records() {
+      match record.parse_data().ok()? {
+        EmfRecordData::SetMapMode(_)
+        | EmfRecordData::SetWindowExtEx(_)
+        | EmfRecordData::SetViewportExtEx(_)
+        | EmfRecordData::ScaleWindowExtEx(_)
+        | EmfRecordData::ScaleViewportExtEx(_) => {
+          extents = extents.record_payload(data, record.record_type, record.data);
+        }
+        EmfRecordData::SetWindowOrgEx(value) => window = value.origin,
+        EmfRecordData::SetViewportOrgEx(value) => viewport = value.origin,
+        EmfRecordData::StretchDiBits(value) if bitmap.is_none() => {
+          bitmap = Some((value, extents, window, viewport));
+        }
+        EmfRecordData::Header(_)
+        | EmfRecordData::Eof(_)
+        | EmfRecordData::SelectObject(_)
+        | EmfRecordData::SelectPalette(_)
+        | EmfRecordData::SetStretchBltMode(_)
+        | EmfRecordData::Comment(EmrComment::Public {
+          comment:
+            EmrPublicComment::WindowsMetafile(_)
+            | EmrPublicComment::BeginGroup(_)
+            | EmrPublicComment::EndGroup,
+          ..
+        }) => {}
+        EmfRecordData::ExtSelectClipRgn(region)
+          if super::emf_mapping::copied_rectangle(&region) == Some(None) => {}
+        _ => return None,
       }
-      EmfRecordData::SetWindowOrgEx(value) => window = value.origin,
-      EmfRecordData::SetViewportOrgEx(value) => viewport = value.origin,
-      EmfRecordData::StretchDiBits(value) if bitmap.is_none() => {
-        bitmap = Some((value, extents, window, viewport));
-      }
-      EmfRecordData::Header(_)
-      | EmfRecordData::Eof(_)
-      | EmfRecordData::SelectObject(_)
-      | EmfRecordData::SelectPalette(_)
-      | EmfRecordData::SetStretchBltMode(_)
-      | EmfRecordData::Comment(EmrComment::Public {
-        comment:
-          EmrPublicComment::WindowsMetafile(_)
-          | EmrPublicComment::BeginGroup(_)
-          | EmrPublicComment::EndGroup,
-        ..
-      }) => {}
-      EmfRecordData::ExtSelectClipRgn(region)
-        if super::emf_mapping::copied_rectangle(&region) == Some(None) => {}
-      _ => return None,
     }
+    let (value, extents, window, viewport) = bitmap?;
+    let [origin_x, origin_y, frame_w, frame_h] = super::metafile_image_bounds(data)?.source;
+    let (sx, sy) = super::emf_window_viewport_scale(
+      extents.mode,
+      extents.window[0],
+      extents.window[1],
+      extents.viewport[0],
+      extents.viewport[1],
+    );
+    let dest_width = value.dest_size.cx as f32 * sx;
+    let dest_height = value.dest_size.cy as f32 * sy;
+    if dest_width <= 0.0 || dest_height <= 0.0 {
+      return None;
+    }
+    let (png, source_size) =
+      classic_emf_full_source_bitmap(&value, None, ClassicEmfBitmapSource::Covering)?;
+    let mut picture = MetafileBitmapPicture {
+      bitmap: MetafileBitmapLayer {
+        data: png,
+        content_type: "image/png",
+        x: (viewport.x as f32 + (value.dest.x as f32 - window.x as f32) * sx - origin_x) / frame_w,
+        y: (viewport.y as f32 + (value.dest.y as f32 - window.y as f32) * sy - origin_y) / frame_h,
+        width: dest_width / frame_w,
+        height: dest_height / frame_h,
+        flip_horizontal: false,
+        flip_vertical: false,
+      },
+      source_size,
+      half_pixel_offset: false,
+    };
+    picture.clip_to_dib(&value);
+    Some(picture)
   }
-  let (value, extents, window, viewport) = bitmap?;
-  let [origin_x, origin_y, frame_w, frame_h] = super::metafile_image_bounds(data)?.source;
-  let (sx, sy) = super::emf_window_viewport_scale(
-    extents.mode,
-    extents.window[0],
-    extents.window[1],
-    extents.viewport[0],
-    extents.viewport[1],
-  );
-  let dest_width = value.dest_size.cx as f32 * sx;
-  let dest_height = value.dest_size.cy as f32 * sy;
-  if dest_width <= 0.0 || dest_height <= 0.0 {
-    return None;
-  }
-  let (png, source_size) =
-    classic_emf_full_source_bitmap(&value, None, ClassicEmfBitmapSource::Covering)?;
-  let mut picture = MetafileBitmapPicture {
-    bitmap: MetafileBitmapLayer {
-      data: png,
-      content_type: "image/png",
-      x: (viewport.x as f32 + (value.dest.x as f32 - window.x as f32) * sx - origin_x) / frame_w,
-      y: (viewport.y as f32 + (value.dest.y as f32 - window.y as f32) * sy - origin_y) / frame_h,
-      width: dest_width / frame_w,
-      height: dest_height / frame_h,
-      flip_horizontal: false,
-      flip_vertical: false,
-    },
-    source_size,
-    half_pixel_offset: false,
-  };
-  picture.clip_to_dib(&value);
-  Some(picture)
 }
 
 impl MetafileBitmapPicture {
@@ -560,7 +564,7 @@ pub fn extract_metafile_bitmap_picture_with_options(
       super::WmfBitmapViewport::Word,
     );
   }
-  if options.suppress_bitmap_layers || options.monochrome_dib_palette_override.is_some() {
+  if options.lifted.bitmaps || options.monochrome_dib_palette_override.is_some() {
     return None;
   }
   let file = EmfMetafileRef::from_bytes(data).ok()?;

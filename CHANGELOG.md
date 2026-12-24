@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.0
+
+- Replaced top-level `from_bytes_strict`, `validate_strict` and
+  `compatibility_diagnostics` with `validate` and `visit_validation_errors`.
+  Issues carry record locations and byte offsets. Check typed reconstruction
+  separately with `rebuild_typed`. Static invalid-data messages are borrowed.
+- Added `refresh_header_metrics` for edited EMF and WMF files. Preserved
+  additional WMF escape and SETRELABS payloads through typed reconstruction.
+- Grouped `RenderOptions` into device, lifted layer, WMF and Office settings.
+  Moved embedded WMF drawing extraction to
+  `EmfPicture::powerpoint_embedded_wmf`. Reuse the same view for drawing,
+  bitmap and fill extraction.
+- Corrected Office picture pen widths, indexed brush colors and palette
+  coordinates. Retained device-pixel strokes during EMF+ playback.
+
 ## 0.3.0
 
 - Switched raster rendering to Vello CPU. Added vector scene, bitmap layer,

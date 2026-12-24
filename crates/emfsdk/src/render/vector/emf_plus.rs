@@ -302,7 +302,7 @@ impl Replay {
             }
           });
         }
-        EmfPlusRecordData::DrawImagePoints(value) if !self.options.suppress_bitmap_layers => {
+        EmfPlusRecordData::DrawImagePoints(value) if !self.options.lifted.bitmaps => {
           if self.accept_embedded_wmf
             && let Some(EmfPlusObjectData::Image(image)) = self.objects.get(&value.image_id)
             && image.image_data_type() == Some(EmfPlusImageDataType::Metafile)

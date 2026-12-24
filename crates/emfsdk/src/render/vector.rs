@@ -13,7 +13,7 @@ use std::collections::HashMap;
 
 use crate::common::SdkEnumValue;
 use crate::emf::{
-  EmfMetafileRef, EmfRecordData, EmfRecordType, EmrArcDirection, EmrComment, EmrMapMode,
+  EmfRecordData, EmfRecordType, EmrArcDirection, EmrComment, EmrMapMode,
   EmrModifyWorldTransformMode, EmrPenLineStyle, EmrPenType, EmrPolygonFillMode, EmrPublicComment,
   EmrStockObject, ExtTextOutOptions,
 };
@@ -193,14 +193,13 @@ pub fn extract_word_wmf_picture_layers(
   options: RenderOptions,
 ) -> RenderResult<Option<Vec<MetafilePictureLayer>>> {
   use crate::wmf::WmfRecordFunction as F;
-  if !options.word_emf_vector_pens
+  if !options.office.word_vector_pens
     || !crate::wmf::looks_like_wmf(data)
     || options.monochrome_dib_palette_override.is_some()
   {
     return Ok(None);
   }
-  let source =
-    WmfMetafileRef::from_bytes(data).map_err(|err| RenderError::from(err.to_string()))?;
+  let source = WmfMetafileRef::from_bytes(data)?;
   let mut bitmap = false;
   let mut other_paint = false;
   for record in source.records() {
@@ -215,17 +214,12 @@ pub fn extract_word_wmf_picture_layers(
       break;
     }
   }
-  if !bitmap
-    || !other_paint
-    || crate::wmf::embedded_enhanced_metafile(data)
-      .map_err(|err| RenderError::from(err.to_string()))?
-      .is_some()
-  {
+  if !bitmap || !other_paint || crate::wmf::embedded_emf(source)?.is_some() {
     return Ok(None);
   }
   let mut layers = Vec::new();
   let Some(mut interpreter) =
-    extract_wmf_interpreter(data, options, WmfVectorMode::Picture, Some(&mut layers))
+    extract_wmf_interpreter(source, options, WmfVectorMode::Picture, Some(&mut layers))
       .map_err(RenderError::from)?
   else {
     return Ok(None);
@@ -258,26 +252,20 @@ fn emf_picture_layers(
   mode: EmfVectorMode<'_>,
 ) -> RenderResult<Option<Vec<MetafilePictureLayer>>> {
   if !is_emf(data)
-    || options.suppress_bitmap_layers
-    || options.suppress_text
-    || options.suppress_solid_pattern_rects
+    || options.lifted.bitmaps
+    || options.lifted.text
+    || options.lifted.solid_pattern_rects
     || options.monochrome_dib_palette_override.is_some()
   {
     return Ok(None);
   }
-  if mode == EmfVectorMode::Picture {
-    let file =
-      EmfMetafileRef::from_bytes(data).map_err(|error| RenderError::from(error.to_string()))?;
-    if !file
-      .records()
-      .any(|record| record.record_kind() == Some(EmfRecordType::StretchDiBits))
-    {
-      return Ok(None);
-    }
+  let picture = super::EmfPicture::from_bytes(data).map_err(RenderError::from)?;
+  if mode == EmfVectorMode::Picture && !picture.content.has_stretch_dib {
+    return Ok(None);
   }
   let mut layers = Vec::new();
   let Some(mut interpreter) =
-    extract_emf_interpreter(data, options, mode, Some(&mut layers)).map_err(RenderError::from)?
+    play_emf(picture, options, mode, Some(&mut layers)).map_err(RenderError::from)?
   else {
     return Ok(None);
   };
@@ -340,16 +328,18 @@ pub fn extract_metafile_vector_drawing_with_options(
   let data = if is_emf(data) {
     data
   } else {
-    embedded =
-      crate::wmf::embedded_enhanced_metafile(data).map_err(|e| RenderError::from(e.to_string()))?;
+    let source = WmfMetafileRef::from_bytes(data)?;
+    embedded = crate::wmf::embedded_emf(source)?;
     let Some(embedded) = &embedded else {
-      return if options.word_emf_vector_pens {
-        let mode = if options.suppress_text && word_wmf_text_can_be_lifted(data, options) {
+      return if options.office.word_vector_pens {
+        let mode = if options.lifted.text
+          && supported_wmf_text(source, options, WmfTextOutput::AfterGraphics)
+        {
           WmfVectorMode::BeforeText
         } else {
           WmfVectorMode::Drawing
         };
-        extract_wmf_interpreter(data, options, mode, None)
+        extract_wmf_interpreter(source, options, mode, None)
           .map(|interpreter| interpreter.map(VectorInterpreter::into_drawing))
           .map_err(RenderError::from)
       } else {
@@ -368,14 +358,14 @@ pub fn extract_powerpoint_wmf_picture_drawing(
   data: &[u8],
   options: RenderOptions,
 ) -> RenderResult<Option<MetafileVectorDrawing>> {
-  if !crate::wmf::looks_like_wmf(data)
-    || crate::wmf::embedded_enhanced_metafile(data)
-      .map_err(|error| RenderError::from(error.to_string()))?
-      .is_some()
-  {
+  if !crate::wmf::looks_like_wmf(data) {
     return Ok(None);
   }
-  extract_wmf_interpreter(data, options, WmfVectorMode::PowerPointPicture, None)
+  let source = WmfMetafileRef::from_bytes(data)?;
+  if crate::wmf::embedded_emf(source)?.is_some() {
+    return Ok(None);
+  }
+  extract_wmf_interpreter(source, options, WmfVectorMode::PowerPointPicture, None)
     .map(|interpreter| interpreter.map(VectorInterpreter::into_drawing))
     .map_err(RenderError::from)
 }
@@ -392,17 +382,13 @@ pub fn extract_metafile_vector_prefix_with_options(
   options: RenderOptions,
 ) -> RenderResult<Option<MetafileVectorPrefix>> {
   use crate::wmf::WmfRecordFunction as F;
-  if !options.word_emf_vector_pens || !looks_like_metafile(data, content_type) || is_emf(data) {
+  if !options.office.word_vector_pens || !looks_like_metafile(data, content_type) || is_emf(data) {
     return Ok(None);
   }
-  if crate::wmf::embedded_enhanced_metafile(data)
-    .map_err(|err| RenderError::from(err.to_string()))?
-    .is_some()
-  {
+  let source = WmfMetafileRef::from_bytes(data)?;
+  if crate::wmf::embedded_emf(source)?.is_some() {
     return Ok(None);
   }
-  let source =
-    WmfMetafileRef::from_bytes(data).map_err(|err| RenderError::from(err.to_string()))?;
   let Some(first_text) = source.records().position(|record| {
     matches!(
       record.normalized_function_kind(),
@@ -411,7 +397,7 @@ pub fn extract_metafile_vector_prefix_with_options(
   }) else {
     return Ok(None);
   };
-  let Some(interpreter) = extract_wmf_interpreter(data, options, WmfVectorMode::Prefix, None)
+  let Some(interpreter) = extract_wmf_interpreter(source, options, WmfVectorMode::Prefix, None)
     .map_err(RenderError::from)?
   else {
     return Ok(None);
@@ -476,7 +462,7 @@ pub fn extract_metafile_vector_scene(
 /// independently lifted; a cosmetic line may disappear with its following
 /// `PATCOPY` rectangle only when their one-device-pixel geometry and color
 /// prove that the later opaque rectangle completely covers the line.
-/// For non-placeable WMF streams, `options.wmf_external_header` supplies the
+/// For non-placeable WMF streams, `options.wmf.external_header` supplies the
 /// same `METAFILEPICT` playback rectangle used by raster replay.
 pub fn extract_metafile_vector_scene_with_options(
   data: &[u8],
@@ -507,8 +493,8 @@ pub fn extract_wmf_effect_vector_scene(
     return Ok(None);
   };
   if metafile.placeable_header.is_none()
-    || options.wmf_conversion_profile.is_none()
-    || !matches!(crate::wmf::embedded_enhanced_metafile(data), Ok(None))
+    || options.wmf.conversion_profile.is_none()
+    || !matches!(crate::wmf::embedded_emf(metafile), Ok(None))
   {
     return Ok(None);
   }
@@ -559,10 +545,14 @@ pub fn extract_metafile_fill_operations(
   }
   let result = if is_emf(data) {
     extract_emf_interpreter(data, options, EmfVectorMode::Fills, None)
-  } else if let Ok(Some(embedded)) = crate::wmf::embedded_enhanced_metafile(data) {
-    extract_emf_interpreter(&embedded.data, options, EmfVectorMode::Fills, None)
   } else {
-    extract_wmf_interpreter(data, options, WmfVectorMode::Scene, None)
+    let source = WmfMetafileRef::from_bytes(data)?;
+    match crate::wmf::embedded_emf(source) {
+      Ok(Some(embedded)) => {
+        extract_emf_interpreter(&embedded.data, options, EmfVectorMode::Fills, None)
+      }
+      _ => extract_wmf_interpreter(source, options, WmfVectorMode::Scene, None),
+    }
   };
   result
     .map(|state| state.map(|state| state.fills))
@@ -746,7 +736,7 @@ impl VectorMapping {
 
   fn wmf(metafile: &WmfMetafileRef<'_>, options: RenderOptions) -> (Self, Option<[f32; 2]>) {
     let (window_org_x, window_org_y, window_ext_x, window_ext_y) =
-      wmf_initial_window(metafile, options.wmf_external_header);
+      wmf_initial_window(metafile, options.wmf.external_header);
     let surface_width = window_ext_x.unsigned_abs().max(1) as f32;
     let surface_height = window_ext_y.unsigned_abs().max(1) as f32;
     Self {
@@ -777,7 +767,7 @@ impl VectorMapping {
   ) -> (Self, Option<[f32; 2]>) {
     let (Some(header), Some(profile)) = (
       metafile.placeable_header.as_ref(),
-      options.wmf_conversion_profile,
+      options.wmf.conversion_profile,
     ) else {
       return (self, None);
     };
@@ -1826,7 +1816,7 @@ pub fn extract_office_emf_text_drawing(
   extract_classic_emf_text_drawing(data, options, ClassicTextHost::Picture).or_else(|| {
     // Excel can print the GDI presentation of Dual pictures, including
     // nested document previews whose EMF+ images are themselves metafiles.
-    if !options.office_emf_picture_frame {
+    if !options.office.picture_frame {
       return None;
     }
     extract_emf_plus_text_drawing(data, options, EmfPlusPlayback::DualFallback)
@@ -1851,7 +1841,7 @@ fn extract_classic_emf_text_drawing(
     return None;
   }
   let clips =
-    super::text_layer::powerpoint_text_clips(data, options.word_emf_logical_font_metrics)?;
+    super::text_layer::powerpoint_text_clips(data, options.office.word_logical_font_metrics)?;
   extract_ordered_emf_drawing(
     data,
     options,
@@ -1878,48 +1868,89 @@ fn extract_ordered_emf_drawing(
   })
 }
 
-/// Recover a complete vector WMF drawn as the sole image in an EMF+ stream.
-pub fn extract_powerpoint_embedded_wmf_drawing(
-  data: &[u8],
-  options: RenderOptions,
-) -> Option<PowerPointEmbeddedWmfDrawing> {
-  if !is_emf(data) || options.monochrome_dib_palette_override.is_some() {
-    return None;
+impl super::EmfPicture<'_> {
+  /// Recover a complete text-free drawing using the Office picture mapping.
+  /// Return None if any operation requires a different playback path.
+  pub fn office_drawing(
+    self,
+    options: RenderOptions,
+  ) -> RenderResult<Option<MetafileVectorDrawing>> {
+    if self.has_emf_plus()
+      || self.content.has_text
+      || self.content.has_stretch_dib
+      || options.monochrome_dib_palette_override.is_some()
+      || options.lifted.text
+      || options.lifted.solid_pattern_rects
+      || options.lifted.bitmaps
+    {
+      return Ok(None);
+    }
+    play_emf(self, options, EmfVectorMode::OfficePicture, None)
+      .map(|state| {
+        state
+          .map(VectorInterpreter::into_drawing)
+          .filter(|d| !d.operations.is_empty())
+      })
+      .map_err(RenderError::from)
   }
-  let signature = crate::wmf::PLACEABLE_KEY.to_le_bytes();
-  let source = EmfMetafileRef::from_bytes(data).ok()?;
-  if !source
-    .records()
-    .filter_map(|record| record.emf_plus_payload())
-    .any(|bytes| {
-      bytes
-        .windows(signature.len())
-        .any(|window| window == signature)
+
+  pub fn fill_operations(
+    self,
+    options: RenderOptions,
+  ) -> RenderResult<Option<Vec<MetafileFillOperation>>> {
+    play_emf(self, options, EmfVectorMode::Fills, None)
+      .map(|state| state.map(|s| s.fills))
+      .map_err(RenderError::from)
+  }
+
+  /// Recover a complete vector WMF drawn as the sole image in an EMF+ stream.
+  pub fn powerpoint_embedded_wmf(
+    self,
+    options: RenderOptions,
+  ) -> Option<PowerPointEmbeddedWmfDrawing> {
+    if !self.has_emf_plus() || options.monochrome_dib_palette_override.is_some() {
+      return None;
+    }
+    let signature = crate::wmf::PLACEABLE_KEY.to_le_bytes();
+    let source = self.file;
+    if !source
+      .records()
+      .filter_map(|record| record.emf_plus_payload())
+      .any(|bytes| {
+        bytes
+          .windows(signature.len())
+          .any(|window| window == signature)
+      })
+    {
+      return None;
+    }
+    let state = play_emf(self, options, EmfVectorMode::PowerPointEmbeddedWmf, None).ok()??;
+    if !state.drawing?.is_empty() || !state.text.is_empty() {
+      return None;
+    }
+    let embedded = state.embedded_wmf?;
+    let options = RenderOptions {
+      wmf: crate::render::WmfOptions {
+        external_header: None,
+        conversion_profile: None,
+        ..options.wmf
+      },
+      office: crate::render::OfficePlayback {
+        word_vector_pens: true,
+        ..options.office
+      },
+      ..options
+    };
+    let drawing = ordered_wmf_text_drawing(&embedded.data, options, WmfTextOutput::Interleaved)?;
+    let mut runs = extract_wmf_text_runs(&embedded.data, options);
+    link_powerpoint_wmf_fonts(&mut runs, options.wmf.ansi_code_page);
+    (drawing.text.len() == runs.len()).then_some(PowerPointEmbeddedWmfDrawing {
+      bounds: embedded.bounds,
+      logical_size: embedded.logical_size,
+      drawing,
+      runs,
     })
-  {
-    return None;
   }
-  let state =
-    extract_emf_interpreter(data, options, EmfVectorMode::PowerPointEmbeddedWmf, None).ok()??;
-  if !state.drawing?.is_empty() || !state.text.is_empty() {
-    return None;
-  }
-  let embedded = state.embedded_wmf?;
-  let options = RenderOptions {
-    wmf_external_header: None,
-    wmf_conversion_profile: None,
-    word_emf_vector_pens: true,
-    ..options
-  };
-  let drawing = ordered_wmf_text_drawing(&embedded.data, options, WmfTextOutput::Interleaved)?;
-  let mut runs = extract_wmf_text_runs(&embedded.data, options);
-  link_powerpoint_wmf_fonts(&mut runs, options.wmf_ansi_code_page);
-  (drawing.text.len() == runs.len()).then_some(PowerPointEmbeddedWmfDrawing {
-    bounds: embedded.bounds,
-    logical_size: embedded.logical_size,
-    drawing,
-    runs,
-  })
 }
 
 /// Recover ordered graphics and text of a PowerPoint OLE picture.
@@ -1962,7 +1993,7 @@ fn extract_emf_plus_text_drawing(
   if options.monochrome_dib_palette_override.is_some()
     || !super::text_layer::can_lift_emf_plus_text(
       data,
-      options.word_emf_logical_font_metrics,
+      options.office.word_logical_font_metrics,
       playback,
     )
   {
@@ -1984,6 +2015,7 @@ enum EmfVectorMode<'a> {
   Drawing,
   Picture,
   WordPicture,
+  OfficePicture,
   OfficeText {
     clips: &'a [usize],
     host: ClassicTextHost,
@@ -2037,8 +2069,20 @@ fn extract_emf_interpreter(
   data: &[u8],
   options: RenderOptions,
   mode: EmfVectorMode<'_>,
+  picture_layers: Option<&mut Vec<MetafilePictureLayer>>,
+) -> Result<Option<VectorInterpreter>, String> {
+  let picture = super::EmfPicture::from_bytes(data).map_err(|e| e.to_string())?;
+  play_emf(picture, options, mode, picture_layers)
+}
+
+fn play_emf(
+  picture: super::EmfPicture<'_>,
+  options: RenderOptions,
+  mode: EmfVectorMode<'_>,
   mut picture_layers: Option<&mut Vec<MetafilePictureLayer>>,
 ) -> Result<Option<VectorInterpreter>, String> {
+  let metafile = picture.file;
+  let data = metafile.record_bytes();
   let drawing = mode != EmfVectorMode::Fills;
   let classic_text = matches!(mode, EmfVectorMode::OfficeText { .. });
   let control = matches!(
@@ -2062,18 +2106,14 @@ fn extract_emf_interpreter(
   .iter()
   .copied()
   .peekable();
-  let metafile = EmfMetafileRef::from_bytes(data).map_err(|error| error.to_string())?;
-  let office_emf_picture_frame = (classic_text || dual) && options.office_emf_picture_frame;
+  // A palette sends the picture through classic GDI conversion, including
+  // pixel-center lines and the excluded last pixel of the recording grid.
+  // The host still places the graphic on the inclusive GDI+ form.
+  let office_emf_picture_frame = (mode == EmfVectorMode::OfficePicture
+    && !picture.content.has_palette)
+    || ((classic_text || dual) && options.office.picture_frame);
   let word_picture = mode == EmfVectorMode::WordPicture;
-  // Excel's text, paths and DIBs share the PlayEnhMetaFile mapping in
-  // text-bearing forms. A pure picture uses the inclusive GDI+ surface.
-  let text_form = office_emf_picture_frame
-    && metafile.records().any(|record| {
-      matches!(
-        record.record_kind(),
-        Some(EmfRecordType::ExtTextOutW | EmfRecordType::ExtTextOutA)
-      )
-    });
+  let text_form = office_emf_picture_frame && picture.content.has_text;
   let geometry = if word_picture || (classic_text && !office_emf_picture_frame) || text_form {
     super::emf_playback_geometry(data)?
   } else {
@@ -2108,7 +2148,7 @@ fn extract_emf_interpreter(
   // as their glyph origins. The host already includes the final pixel.
   if classic_text && !control && !office_emf_picture_frame {
     interpreter.recording_grid_cap = Some(
-      if !options.word_emf_vector_pens
+      if !options.office.word_vector_pens
         && matches!(
           mode,
           EmfVectorMode::OfficeText {
@@ -2125,7 +2165,7 @@ fn extract_emf_interpreter(
   }
   if drawing {
     interpreter.drawing = Some(Vec::new());
-    if options.word_emf_vector_pens {
+    if options.office.word_vector_pens || mode == EmfVectorMode::OfficePicture {
       interpreter.word_pens =
         super::metafile_physical_size(data, Some("image/emf")).and_then(word_pen::State::new);
     }
@@ -2134,7 +2174,7 @@ fn extract_emf_interpreter(
   let mut saw_eof = false;
   let mut path = super::classic_path::PathBracket::default();
   let mut saw_intersect_clip = false;
-  let decomposed_stream = options.suppress_text && options.suppress_solid_pattern_rects;
+  let decomposed_stream = options.lifted.text && options.lifted.solid_pattern_rects;
   let mut emf_plus_playback = false;
   let mut emf_device_context = None;
   let mut get_dc = false;
@@ -2177,7 +2217,7 @@ fn extract_emf_interpreter(
     if path.has_path() && matches!(record, EmfRecordData::SaveDc | EmfRecordData::RestoreDc(_)) {
       return Ok(None);
     }
-    let kind = crate::emf::EmfRecordType::from_raw(record_type);
+    let kind = EmfRecordType::from_raw(record_type);
     if (path.is_recording() && !kind.is_some_and(super::classic_path::is_state))
       || kind.is_some_and(super::classic_path::is_path_control)
     {
@@ -2304,11 +2344,12 @@ fn extract_emf_interpreter(
         interpreter.graphics.mapping.world_transform = updated;
         true
       }
-      EmfRecordData::CreatePen(value) => {
+      EmfRecordData::CreatePen(mut value) => {
+        value.color = picture.content.resolve(value.color);
         // MS-EMF LogPen defines the width by Width.x alone. Some
         // producers duplicate it in Width.y, which GDI ignores.
         let pen = if interpreter.word_pens.is_some() {
-          word_pen::classic_pen(&value)
+          word_pen::classic_pen(&value, get_dc || dual)
         } else {
           match value.pen_line_style_kind() {
             Some(EmrPenLineStyle::Null) => VectorPen::Null,
@@ -2343,7 +2384,8 @@ fn extract_emf_interpreter(
         objects.insert(value.object_index, VectorObject::Pen(pen));
         true
       }
-      EmfRecordData::ExtCreatePen(value) => {
+      EmfRecordData::ExtCreatePen(mut value) => {
+        value.color = picture.content.resolve(value.color);
         objects.insert(
           value.object_index,
           VectorObject::Pen(if interpreter.word_pens.is_some() {
@@ -2370,7 +2412,9 @@ fn extract_emf_interpreter(
         objects.insert(
           value.object_index,
           VectorObject::Brush(match value.brush_style_kind() {
-            Some(WmfBrushStyle::Solid) => VectorBrush::Solid(color(value.color)),
+            Some(WmfBrushStyle::Solid) => {
+              VectorBrush::Solid(color(picture.content.resolve(value.color)))
+            }
             Some(WmfBrushStyle::Null) => VectorBrush::Null,
             _ => VectorBrush::Unsupported,
           }),
@@ -2412,7 +2456,7 @@ fn extract_emf_interpreter(
           interpreter.emit_classic_device_line(start, end)
         } else if drawing {
           interpreter.emit_polyline(&[start, end])
-        } else if options.suppress_solid_pattern_rects
+        } else if options.lifted.solid_pattern_rects
           && emf_line_can_be_covered_by_patcopy(start, end, interpreter.graphics)
         {
           pending_line = Some((start, end, interpreter.graphics));
@@ -2594,7 +2638,7 @@ fn extract_emf_interpreter(
       | EmfRecordData::ExtTextOutW(_)
       | EmfRecordData::PolyTextOutA(_)
       | EmfRecordData::PolyTextOutW(_)
-        if options.suppress_text =>
+        if options.lifted.text =>
       {
         true
       }
@@ -2728,7 +2772,7 @@ fn extract_emf_interpreter(
         }
         emitted
       }
-      EmfRecordData::BitBlt(value) if options.suppress_solid_pattern_rects => {
+      EmfRecordData::BitBlt(value) if options.lifted.solid_pattern_rects => {
         if let Some((start, end, mut graphics)) = pending_line.take() {
           graphics.brush = interpreter.graphics.brush;
           emf_line_is_covered_by_following_patcopy(start, end, graphics, &value)
@@ -2795,6 +2839,7 @@ fn extract_emf_interpreter(
       | EmfRecordData::SetColorAdjustment(_)
       | EmfRecordData::SetTextColor(_)
       | EmfRecordData::SetBkColor(_)
+      | EmfRecordData::CreatePalette(_)
       | EmfRecordData::SelectPalette(_)
       | EmfRecordData::ResizePalette(_)
       | EmfRecordData::RealizePalette
@@ -2920,7 +2965,8 @@ impl WmfLiftTextState {
 /// remaining color, clipping, decoration, spacing and bitmap-font cases stay
 /// conservative. No later graphics may move in front of the lifted text.
 pub(super) fn word_wmf_text_can_be_lifted(data: &[u8], options: RenderOptions) -> bool {
-  supported_wmf_text(data, options, WmfTextOutput::AfterGraphics)
+  WmfMetafileRef::from_bytes(data)
+    .is_ok_and(|source| supported_wmf_text(source, options, WmfTextOutput::AfterGraphics))
 }
 
 /// Recover a complete source-ordered picture only if every paint and every
@@ -2940,8 +2986,6 @@ pub fn extract_powerpoint_text_drawing(
 ) -> Option<MetafileTextDrawing> {
   if super::is_emf(data) {
     extract_powerpoint_emf_text_drawing(data, options)
-  } else if let Some(emf) = crate::wmf::embedded_enhanced_metafile(data).ok()? {
-    extract_powerpoint_emf_drawing(&emf.data, options, true)
   } else {
     ordered_wmf_text_drawing(data, options, WmfTextOutput::PowerPoint)
   }
@@ -2959,15 +3003,19 @@ fn ordered_wmf_text_drawing(
   options: RenderOptions,
   output: WmfTextOutput,
 ) -> Option<MetafileTextDrawing> {
-  if !crate::wmf::looks_like_wmf(data)
-    || options.monochrome_dib_palette_override.is_some()
-    || !supported_wmf_text(data, options, output)
-    || (output != WmfTextOutput::PowerPoint
-      && crate::wmf::embedded_enhanced_metafile(data).ok()?.is_some())
-  {
+  if !crate::wmf::looks_like_wmf(data) || options.monochrome_dib_palette_override.is_some() {
     return None;
   }
-  let state = extract_wmf_interpreter(data, options, WmfVectorMode::OrderedText, None).ok()??;
+  let source = WmfMetafileRef::from_bytes(data).ok()?;
+  if let Some(emf) = crate::wmf::embedded_emf(source).ok()? {
+    return (output == WmfTextOutput::PowerPoint)
+      .then(|| extract_powerpoint_emf_drawing(&emf.data, options, true))
+      .flatten();
+  }
+  if !supported_wmf_text(source, options, output) {
+    return None;
+  }
+  let state = extract_wmf_interpreter(source, options, WmfVectorMode::OrderedText, None).ok()??;
   let operations = state.drawing?;
   if output == WmfTextOutput::PowerPoint {
     if state.text.is_empty() && operations.is_empty() {
@@ -2997,25 +3045,20 @@ fn wmf_text_noop(record: &WmfRecordData) -> bool {
 // MS-WMF 2.3.6.32 defines a zero-byte POSTSCRIPT_IGNORE. Older producers
 // store the driver toggle as a WORD. Accept only Boolean values in picture
 // playback and keep strict record parsing and the editable bytes intact.
-fn wmf_postscript_toggle(record: &crate::wmf::WmfRecordRef<'_>) -> bool {
-  record.normalized_function_kind() == Some(crate::wmf::WmfRecordFunction::Escape)
-    && matches!(record.data, &[lo, hi, 2, 0, 0 | 1, 0]
-      if u16::from_le_bytes([lo, hi]) == crate::wmf::WmfMetafileEscape::PostScriptIgnore.raw())
-}
-
-fn supported_wmf_text(data: &[u8], options: RenderOptions, output: WmfTextOutput) -> bool {
-  use crate::wmf::WmfRecordFunction as F;
-  let Ok(source) = WmfMetafileRef::from_bytes(data) else {
-    return false;
-  };
+fn supported_wmf_text(
+  source: WmfMetafileRef<'_>,
+  options: RenderOptions,
+  output: WmfTextOutput,
+) -> bool {
   let ordered = output != WmfTextOutput::AfterGraphics;
   let picture_window = output == WmfTextOutput::PowerPoint
     && source.placeable_header.is_none()
     && options
-      .wmf_image_reference
+      .wmf
+      .image_reference
       .and_then(|r| r.picture_frame(&source))
       .is_some();
-  if (output != WmfTextOutput::PowerPoint && !options.word_emf_vector_pens)
+  if (output != WmfTextOutput::PowerPoint && !options.office.word_vector_pens)
     || (!picture_window
       && !source
         .placeable_header
@@ -3031,8 +3074,8 @@ fn supported_wmf_text(data: &[u8], options: RenderOptions, output: WmfTextOutput
     anisotropic: true,
     needs_position: false,
     word_picture: output == WmfTextOutput::Interleaved
-      && options.wmf_image_reference.is_some()
-      && options.wmf_conversion_profile.is_some(),
+      && options.wmf.image_reference.is_some()
+      && options.wmf.conversion_profile.is_some(),
   };
   let mut saved = Vec::new();
   let mut objects = vec![None; source.header.number_of_objects as usize];
@@ -3041,15 +3084,16 @@ fn supported_wmf_text(data: &[u8], options: RenderOptions, output: WmfTextOutput
   let mut recorded_preview = false;
   let mut eof = false;
   for record in source.records() {
-    if record.normalized_function_kind() == Some(F::SetRelabs)
-      || (output == WmfTextOutput::PowerPoint && wmf_postscript_toggle(&record))
-    {
-      continue;
-    }
     let Ok(record) = record.parse_data() else {
       return false;
     };
     match record {
+      WmfRecordData::SetRelabs(_) => continue,
+      WmfRecordData::Escape(value)
+        if output == WmfTextOutput::PowerPoint && value.post_script_ignore().is_some() =>
+      {
+        continue;
+      }
       WmfRecordData::Eof(_) => {
         eof = true;
         break;
@@ -3069,7 +3113,7 @@ fn supported_wmf_text(data: &[u8], options: RenderOptions, output: WmfTextOutput
       // labels. A reflected viewport is a separate operation.
       WmfRecordData::SetWindowExt(value)
         if output == WmfTextOutput::PowerPoint
-          && options.wmf_image_reference.is_some()
+          && options.wmf.image_reference.is_some()
           && value.x > 0
           && value.y < 0 => {}
       WmfRecordData::SetWindowExt(value) | WmfRecordData::SetViewportExt(value)
@@ -3091,7 +3135,7 @@ fn supported_wmf_text(data: &[u8], options: RenderOptions, output: WmfTextOutput
         if output == WmfTextOutput::PowerPoint
           && value.escape_kind() == Some(crate::wmf::WmfMetafileEscape::PostScriptData) =>
       {
-        recorded_preview = options.wmf_image_reference.is_some();
+        recorded_preview = options.wmf.image_reference.is_some();
       }
       WmfRecordData::SetBkMode(value) => dc.transparent = value.value == 1,
       // COLORREF RGB and PALETTERGB both carry the requested RGB components.
@@ -3108,13 +3152,13 @@ fn supported_wmf_text(data: &[u8], options: RenderOptions, output: WmfTextOutput
         // The Word conversion records the selected LOGFONT's average width
         // in the glyph advances. Ordered output can keep those advances on
         // each side of a drawing operation (e.g. tall equation delimiters).
-        let converted = options.wmf_conversion_profile.is_some();
+        let converted = options.wmf.conversion_profile.is_some();
         let explicit_width = output == WmfTextOutput::PowerPoint
           || (converted && output == WmfTextOutput::Interleaved);
         // A PowerPoint picture frame maps even a small logical em to
         // printer units, as in the exponent labels on logarithmic axes.
         let scaled = converted
-          || (output == WmfTextOutput::PowerPoint && options.wmf_image_reference.is_some());
+          || (output == WmfTextOutput::PowerPoint && options.wmf.image_reference.is_some());
         let supported = (font.height <= -7 || (font.height < 0 && scaled))
           && (font.width == 0 || (font.width > 0 && explicit_width))
           && font.orientation == font.escapement
@@ -3159,7 +3203,7 @@ fn supported_wmf_text(data: &[u8], options: RenderOptions, output: WmfTextOutput
       WmfRecordData::SelectPalette(value)
         if output == WmfTextOutput::PowerPoint
           && source.placeable_header.is_some()
-          && options.wmf_image_reference.is_some()
+          && options.wmf.image_reference.is_some()
           && matches!(
             objects.get(value.index as usize),
             Some(Some(WmfLiftObject::Palette))
@@ -3207,9 +3251,12 @@ fn supported_wmf_text(data: &[u8], options: RenderOptions, output: WmfTextOutput
     && (ordered
       || matches!(
         extract_wmf_interpreter(
-          data,
+          source,
           RenderOptions {
-            suppress_text: true,
+            lifted: crate::render::LiftedLayers {
+              text: true,
+              ..options.lifted
+            },
             ..options
           },
           if bitmap_seen {
@@ -3233,10 +3280,10 @@ fn wmf_pattern(
 ) -> Option<VectorObject> {
   // A pattern repeats in device pixels across the original picture form.
   // Use the same frame as the ordered geometry and text players.
-  let device_pixels = if let Some(reference) = options.wmf_image_reference {
+  let device_pixels = if let Some(reference) = options.wmf.image_reference {
     reference.picture_frame(file)?.form_size_pixels
   } else {
-    let profile = options.wmf_conversion_profile?;
+    let profile = options.wmf.conversion_profile?;
     let (width, height) = super::wmf_conversion_physical_frame(file, options)?;
     let bounds = super::image_bounds_from_frame(
       [0, 0, width as i32, height as i32],
@@ -3337,20 +3384,22 @@ fn wmf_rect_l(rect: crate::wmf::WmfRectRecord) -> crate::types::RectL {
 }
 
 fn extract_wmf_interpreter(
-  data: &[u8],
+  metafile: WmfMetafileRef<'_>,
   options: RenderOptions,
   mode: WmfVectorMode,
   mut picture_layers: Option<&mut Vec<MetafilePictureLayer>>,
 ) -> Result<Option<VectorInterpreter>, String> {
-  let metafile = WmfMetafileRef::from_bytes(data).map_err(|error| error.to_string())?;
   // A picture DC already maps the original logical window into the
   // inclusive recording surface. Keep the conversion profile for text
   // advances without applying the placeable origin again to its paths.
   let recorded_picture =
-    mode == WmfVectorMode::OrderedText && options.wmf_image_reference.is_some();
+    mode == WmfVectorMode::OrderedText && options.wmf.image_reference.is_some();
   let mapping_options = if recorded_picture {
     RenderOptions {
-      wmf_conversion_profile: None,
+      wmf: crate::render::WmfOptions {
+        conversion_profile: None,
+        ..options.wmf
+      },
       ..options
     }
   } else {
@@ -3360,7 +3409,7 @@ fn extract_wmf_interpreter(
   let mut interpreter = VectorInterpreter::new(mapping);
   let powerpoint_picture = mode == WmfVectorMode::PowerPointPicture || recorded_picture;
   let control = mode == WmfVectorMode::PowerPointPicture
-    && options.wmf_image_reference.is_some()
+    && options.wmf.image_reference.is_some()
     && metafile.placeable_header.is_none();
   let vector_frame = if mode == WmfVectorMode::PowerPointPicture {
     powerpoint::realize_frame(&mut interpreter, &metafile, options)
@@ -3369,7 +3418,8 @@ fn extract_wmf_interpreter(
   };
   if mode == WmfVectorMode::OrderedText
     && let Some(frame) = options
-      .wmf_image_reference
+      .wmf
+      .image_reference
       .and_then(|r| r.picture_frame(&metafile))
   {
     if metafile.placeable_header.is_none() {
@@ -3395,7 +3445,7 @@ fn extract_wmf_interpreter(
   if mode == WmfVectorMode::Drawing
     && let Some(pixels) = form_pixels
   {
-    if options.office_emf_picture_frame {
+    if options.office.picture_frame {
       // The converted GDI+ image retains the fractional placeable origin
       // and uses the same path coordinates for filled and stroked geometry.
       interpreter.office_emf_picture_frame = true;
@@ -3407,6 +3457,26 @@ fn extract_wmf_interpreter(
       mapping.playback_origin_y = mapping.viewport_org_y as f32;
       interpreter.wmf_form_pixels = Some(pixels);
     }
+  }
+  // Word and PowerPoint use the same GDI+ path conventions for a
+  // placeable picture. Binary presentations keep their local recording DC.
+  let picture_size = vector_frame.or_else(|| {
+    let header = metafile.placeable_header?;
+    (mode == WmfVectorMode::Drawing
+      && options.office.picture_frame
+      && header.inch != 0
+      && header.left < header.right
+      && header.top < header.bottom)
+      .then(|| {
+        let pt = 72.0 / f32::from(header.inch);
+        [
+          f32::from(header.right.abs_diff(header.left)) * pt,
+          f32::from(header.bottom.abs_diff(header.top)) * pt,
+        ]
+      })
+  });
+  if let Some(size) = picture_size {
+    interpreter.hairline_width = Some(size.map(|extent| 0.14 / extent));
   }
   let drawing = mode != WmfVectorMode::Scene;
   if drawing {
@@ -3427,7 +3497,7 @@ fn extract_wmf_interpreter(
     if (matches!(
       mode,
       WmfVectorMode::BeforeText | WmfVectorMode::Prefix | WmfVectorMode::OrderedText
-    ) || (mode == WmfVectorMode::Picture && options.suppress_text))
+    ) || (mode == WmfVectorMode::Picture && options.lifted.text))
       && matches!(
         record.normalized_function_kind(),
         Some(crate::wmf::WmfRecordFunction::TextOut | crate::wmf::WmfRecordFunction::ExtTextOut)
@@ -3478,13 +3548,12 @@ fn extract_wmf_interpreter(
     // it. Historical producers retain a WORD parameter. Do not feed that
     // unused payload through the unit-variant decoder or discard its bytes
     // from the editable metafile model.
-    if record.normalized_function_kind() == Some(crate::wmf::WmfRecordFunction::SetRelabs) {
-      continue;
-    }
-    if powerpoint_picture && wmf_postscript_toggle(&record) {
-      continue;
-    }
     let record = record.parse_data().map_err(|error| error.to_string())?;
+    if matches!(&record, WmfRecordData::SetRelabs(_))
+      || matches!(&record, WmfRecordData::Escape(value) if powerpoint_picture && value.post_script_ignore().is_some())
+    {
+      continue;
+    }
     if interpreter.graphics.binary_raster_operation == Some(WmfBinaryRasterOperation::Nop) {
       // EPS previews establish their bounds with R2_NOP and a rectangle.
       // That operation leaves the pixels and current point unchanged.
@@ -3634,11 +3703,10 @@ fn extract_wmf_interpreter(
             } else if interpreter.hairline_width.is_some()
               && value.pen.width.x == 0
               && matches!(value.pen.color_ref.reserved, 0 | 2)
-              // Ordered pictures record a zero-width PS_SOLID as one
-              // logical unit on pixel centers. PS_INSIDEFRAME retains
-              // the cosmetic hairline instead.
+              // Keep the authored zero distinct from a one-unit stroke
+              // on picture frames with a known output hairline.
               && (value.pen.pen_line_style_kind() == Some(WmfPenLineStyle::InsideFrame)
-                || (vector_frame.is_some() && value.pen.pen_line_style_kind() == Some(WmfPenLineStyle::Solid)))
+                || (picture_size.is_some() && value.pen.pen_line_style_kind() == Some(WmfPenLineStyle::Solid)))
             {
               VectorPen::Hairline(color(value.pen.color_ref))
             } else if drawing
@@ -3757,7 +3825,10 @@ fn extract_wmf_interpreter(
           x: i32::from(value.x),
           y: i32::from(value.y),
         };
-        let supported = if drawing {
+        let supported = if picture_size.is_some() {
+          // GDI+ strokes the full segment, including the supplied endpoint.
+          interpreter.emit_polyline(&[start, end])
+        } else if drawing {
           interpreter.emit_wmf_line(start, end)
         } else {
           interpreter.graphics.pen == VectorPen::Null
@@ -3819,7 +3890,7 @@ fn extract_wmf_interpreter(
       }
       WmfRecordData::PatBlt(value)
         if (mode == WmfVectorMode::PowerPointPicture
-          || (mode == WmfVectorMode::OrderedText && options.wmf_image_reference.is_some()))
+          || (mode == WmfVectorMode::OrderedText && options.wmf.image_reference.is_some()))
           && value.raster_operation_code() == WmfTernaryRasterOperationCode::PATCOPY
           && (matches!(interpreter.graphics.brush, VectorBrush::Solid(_))
             || (control && matches!(interpreter.graphics.brush, VectorBrush::Pattern { .. }))) =>
@@ -3856,18 +3927,19 @@ fn extract_wmf_interpreter(
         {
           interpreter.emit_recorded_wmf_rectangle(rect)
         } else {
-          // A one-unit inside-frame pen occupies the last covered row and
-          // column. The regular shape keeps the open far edges of its bounds.
+          // The WMF picture converter excludes the right and bottom edges
+          // in logical units before mapping the rectangle into the form.
           let offset = i32::from(
-            mode == WmfVectorMode::OrderedText
-              && (interpreter.office_emf_picture_frame
-                || matches!(
-                  interpreter.graphics.pen,
-                  VectorPen::Logical {
-                    inside_frame: true,
-                    ..
-                  }
-                )),
+            picture_size.is_some()
+              || mode == WmfVectorMode::OrderedText
+                && (interpreter.office_emf_picture_frame
+                  || matches!(
+                    interpreter.graphics.pen,
+                    VectorPen::Logical {
+                      inside_frame: true,
+                      ..
+                    }
+                  )),
           );
           interpreter.emit_wmf_rectangle(
             rect.left,
@@ -3885,7 +3957,7 @@ fn extract_wmf_interpreter(
       WmfRecordData::StretchDib(value)
         if mode == WmfVectorMode::Picture
           || (mode == WmfVectorMode::OrderedText
-            && !options.suppress_bitmap_layers
+            && !options.lifted.bitmaps
             && interpreter.graphics.excluded_clip.is_none()) =>
       {
         let Some(source) = wmf_copy_bitmap(&value) else {
@@ -3980,8 +4052,7 @@ fn extract_wmf_interpreter(
       // These records only affect output kinds that this strict stream does
       // not accept. Keeping them allows ordinary producer/DC setup while any
       // later text, bitmap, region, or stroked primitive still falls back.
-      WmfRecordData::SetRelabs
-      | WmfRecordData::SetBkMode(_)
+      WmfRecordData::SetBkMode(_)
       | WmfRecordData::SetRop2(_)
       | WmfRecordData::SetStretchBltMode(_)
       | WmfRecordData::SetTextAlign(_)
@@ -4005,7 +4076,7 @@ fn extract_wmf_interpreter(
   if let (Some(length), Some(operations)) = (prefix_len, &mut interpreter.drawing) {
     operations.truncate(length);
   }
-  if let (Some(frame), Some(operations)) = (vector_frame, &mut interpreter.drawing) {
+  if let (Some(frame), Some(operations)) = (picture_size, &mut interpreter.drawing) {
     powerpoint::realize_pens(operations, frame);
   }
   Ok(saw_eof.then_some(interpreter))
@@ -4160,7 +4231,7 @@ fn wmf_fill_rule(rule: Option<WmfPolyFillMode>) -> Option<MetafileVectorFillRule
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::render::WmfConversionProfile;
+  use crate::render::{LiftedLayers, OfficePlayback, WmfConversionProfile, WmfOptions};
   use crate::wmf::WmfPlaceableHeader;
 
   #[test]
@@ -4230,6 +4301,12 @@ mod tests {
       assert_eq!(subpaths[0][0].x, start / 16.);
       assert_eq!(subpaths[0][1].x, finish / 16.);
     }
+  }
+
+  fn word_vector_options() -> RenderOptions {
+    let mut options = RenderOptions::default();
+    options.office.word_vector_pens = true;
+    options
   }
 
   fn word_wmf_primitives(pen_style: u16, width: i16) -> crate::wmf::WmfMetafile {
@@ -4438,12 +4515,9 @@ mod tests {
     font.height = -6;
     source.records[7] = WmfRecordData::CreateFontIndirect(font).to_record().unwrap();
     let bytes = source.to_bytes().unwrap();
-    let mut options = RenderOptions {
-      word_emf_vector_pens: true,
-      ..Default::default()
-    };
+    let mut options = word_vector_options();
     assert!(extract_word_wmf_text_drawing(&bytes, options).is_none());
-    options.wmf_conversion_profile = Some(wmf_conversion_test_profile());
+    options.wmf.conversion_profile = Some(wmf_conversion_test_profile());
     let ordered = extract_word_wmf_text_drawing(&bytes, options).unwrap();
     let MetafileVectorDraw::Pattern {
       rows,
@@ -4469,7 +4543,10 @@ mod tests {
     let picture = extract_powerpoint_text_drawing(
       &picture_bytes,
       RenderOptions {
-        wmf_image_reference: Some(reference),
+        wmf: WmfOptions {
+          image_reference: Some(reference),
+          ..Default::default()
+        },
         ..Default::default()
       },
     )
@@ -4532,8 +4609,14 @@ mod tests {
         .unwrap(),
     );
     let options = RenderOptions {
-      word_emf_vector_pens: true,
-      suppress_text: true,
+      lifted: LiftedLayers {
+        text: true,
+        ..Default::default()
+      },
+      office: OfficePlayback {
+        word_vector_pens: true,
+        ..Default::default()
+      },
       ..Default::default()
     };
     let bytes = source.to_bytes().unwrap();
@@ -4570,7 +4653,10 @@ mod tests {
       extract_word_wmf_picture_layers(
         &bytes,
         RenderOptions {
-          suppress_text: false,
+          lifted: LiftedLayers {
+            text: false,
+            ..options.lifted
+          },
           ..options
         }
       )
@@ -4606,8 +4692,14 @@ mod tests {
     let source = word_wmf_selected_text();
     let bytes = source.to_bytes().unwrap();
     let options = RenderOptions {
-      word_emf_vector_pens: true,
-      suppress_text: true,
+      lifted: LiftedLayers {
+        text: true,
+        ..Default::default()
+      },
+      office: OfficePlayback {
+        word_vector_pens: true,
+        ..Default::default()
+      },
       ..Default::default()
     };
     assert!(super::super::metafile_text_can_be_lifted_with_options(
@@ -4643,10 +4735,7 @@ mod tests {
   #[test]
   fn word_wmf_selected_text_accepts_the_defined_font_mapper_flags() {
     use crate::wmf::*;
-    let options = RenderOptions {
-      word_emf_vector_pens: true,
-      ..Default::default()
-    };
+    let options = word_vector_options();
     for (value, admitted) in [(0, true), (1, true), (2, false), (3, false)] {
       let mut source = word_wmf_selected_text();
       source.records.insert(
@@ -4665,10 +4754,7 @@ mod tests {
   #[test]
   fn selected_wmf_text_checks_the_code_page_before_lifting() {
     use crate::wmf::*;
-    let options = RenderOptions {
-      word_emf_vector_pens: true,
-      ..Default::default()
-    };
+    let options = word_vector_options();
     for (charset, name, valid) in [
       (186, "Arial", true),
       (99, "Arial", false),
@@ -4696,10 +4782,7 @@ mod tests {
   #[test]
   fn word_wmf_selected_text_decodes_dbcs_with_natural_advances() {
     use crate::wmf::*;
-    let options = RenderOptions {
-      word_emf_vector_pens: true,
-      ..Default::default()
-    };
+    let options = word_vector_options();
     let mut source = word_wmf_selected_text();
     let WmfRecordData::CreateFontIndirect(mut font) = source.records[7].parse_data().unwrap()
     else {
@@ -4779,22 +4862,19 @@ mod tests {
     );
     assert!(word_wmf_text_can_be_lifted(
       &source.to_bytes().unwrap(),
-      RenderOptions {
-        word_emf_vector_pens: true,
-        ..Default::default()
-      }
+      word_vector_options()
     ));
   }
 
   #[test]
   fn word_wmf_explicit_width_requires_converted_natural_advances() {
     use crate::wmf::WmfRecordData;
-    let options = RenderOptions {
-      word_emf_vector_pens: true,
-      ..Default::default()
-    };
+    let options = word_vector_options();
     let converted = RenderOptions {
-      wmf_conversion_profile: Some(OFFICE_WMF_DEVICE),
+      wmf: WmfOptions {
+        conversion_profile: Some(OFFICE_WMF_DEVICE),
+        ..options.wmf
+      },
       ..options
     };
     // The first font draws TextOut. The second has an ExtTextOut Dx array.
@@ -4820,8 +4900,14 @@ mod tests {
   fn word_picture_relative_text_needs_a_known_graphics_position() {
     use crate::wmf::*;
     let options = RenderOptions {
-      word_emf_vector_pens: true,
-      wmf_conversion_profile: Some(OFFICE_WMF_DEVICE),
+      wmf: WmfOptions {
+        conversion_profile: Some(OFFICE_WMF_DEVICE),
+        ..powerpoint_wmf_options().wmf
+      },
+      office: OfficePlayback {
+        word_vector_pens: true,
+        ..powerpoint_wmf_options().office
+      },
       ..powerpoint_wmf_options()
     };
     let mut source = word_wmf_selected_text();
@@ -4852,10 +4938,7 @@ mod tests {
   #[test]
   fn word_wmf_text_drawing_places_a_clipped_label_before_later_paint() {
     use crate::wmf::*;
-    let options = RenderOptions {
-      word_emf_vector_pens: true,
-      ..Default::default()
-    };
+    let options = word_vector_options();
     let mut source = word_wmf_selected_text();
     let clip = WmfRectRecord {
       left: 1,
@@ -4906,8 +4989,14 @@ mod tests {
   fn word_wmf_clipped_top_aligned_text_requires_recorded_advances() {
     use crate::wmf::*;
     let options = RenderOptions {
-      word_emf_vector_pens: true,
-      wmf_conversion_profile: Some(OFFICE_WMF_DEVICE),
+      wmf: WmfOptions {
+        conversion_profile: Some(OFFICE_WMF_DEVICE),
+        ..powerpoint_wmf_options().wmf
+      },
+      office: OfficePlayback {
+        word_vector_pens: true,
+        ..powerpoint_wmf_options().office
+      },
       ..powerpoint_wmf_options()
     };
     let mut source = word_wmf_selected_text();
@@ -4964,8 +5053,14 @@ mod tests {
   fn word_wmf_selected_text_rejects_occlusion_and_unrepresented_text_modes() {
     use crate::wmf::*;
     let options = RenderOptions {
-      word_emf_vector_pens: true,
-      suppress_text: true,
+      lifted: LiftedLayers {
+        text: true,
+        ..Default::default()
+      },
+      office: OfficePlayback {
+        word_vector_pens: true,
+        ..Default::default()
+      },
       ..Default::default()
     };
     let check = |source: WmfMetafile| {
@@ -5110,12 +5205,15 @@ mod tests {
 
   fn powerpoint_wmf_options() -> RenderOptions {
     RenderOptions {
-      wmf_image_reference: Some(crate::render::WmfImageReference {
-        device_pixels: OFFICE_WMF_DEVICE.device_pixels,
-        device_millimeters: OFFICE_WMF_DEVICE.device_millimeters,
-        fallback_units_per_inch: OFFICE_WMF_DEVICE.display_units_per_inch(),
-        alpha_from_scratch_dc: false,
-      }),
+      wmf: WmfOptions {
+        image_reference: Some(crate::render::WmfImageReference {
+          device_pixels: OFFICE_WMF_DEVICE.device_pixels,
+          device_millimeters: OFFICE_WMF_DEVICE.device_millimeters,
+          fallback_units_per_inch: OFFICE_WMF_DEVICE.display_units_per_inch(),
+          alpha_from_scratch_dc: false,
+        }),
+        ..Default::default()
+      },
       ..Default::default()
     }
   }
@@ -5247,7 +5345,8 @@ mod tests {
     use crate::wmf::*;
     let options = powerpoint_wmf_options();
     let (far, viewport) = options
-      .wmf_image_reference
+      .wmf
+      .image_reference
       .unwrap()
       .control_vector_frame([39, 214])
       .unwrap();
@@ -5346,7 +5445,10 @@ mod tests {
       extract_powerpoint_wmf_picture_drawing(
         &source.to_bytes().unwrap(),
         RenderOptions {
-          wmf_conversion_profile: Some(OFFICE_WMF_DEVICE),
+          wmf: WmfOptions {
+            conversion_profile: Some(OFFICE_WMF_DEVICE),
+            ..Default::default()
+          },
           ..Default::default()
         },
       )
@@ -5378,10 +5480,7 @@ mod tests {
   #[test]
   fn word_wmf_rectangle_keeps_the_selected_brush_and_pen_before_polylines() {
     use crate::wmf::{WmfRecordData, WmfRectRecord};
-    let options = RenderOptions {
-      word_emf_vector_pens: true,
-      ..Default::default()
-    };
+    let options = word_vector_options();
     for (pen, expected) in [
       (WmfPenLineStyle::Solid, Some(3)),
       (WmfPenLineStyle::Null, Some(1)),
@@ -5438,10 +5537,7 @@ mod tests {
       let drawing = extract_metafile_vector_drawing_with_options(
         &bytes,
         Some("image/wmf"),
-        RenderOptions {
-          word_emf_vector_pens: true,
-          ..Default::default()
-        },
+        word_vector_options(),
       )
       .unwrap()
       .unwrap();
@@ -5524,10 +5620,7 @@ mod tests {
       let drawing = extract_metafile_vector_drawing_with_options(
         &source.to_bytes().unwrap(),
         Some("image/wmf"),
-        RenderOptions {
-          word_emf_vector_pens: true,
-          ..Default::default()
-        },
+        word_vector_options(),
       )
       .unwrap()
       .unwrap();
@@ -5556,10 +5649,7 @@ mod tests {
 
   #[test]
   fn wmf_pen_ignores_the_unused_width_y_component() {
-    let options = RenderOptions {
-      word_emf_vector_pens: true,
-      ..Default::default()
-    };
+    let options = word_vector_options();
     let draw = |source: &crate::wmf::WmfMetafile| {
       extract_metafile_vector_drawing_with_options(
         &source.to_bytes().unwrap(),
@@ -5585,10 +5675,7 @@ mod tests {
   #[test]
   fn word_wmf_vector_drawing_rejects_incomplete_text_pens_and_destination_ops() {
     use crate::wmf::*;
-    let options = RenderOptions {
-      word_emf_vector_pens: true,
-      ..Default::default()
-    };
+    let options = word_vector_options();
     let mut source = word_wmf_primitives(WmfPenLineStyle::Solid.raw(), 0);
     let mut dashed = word_wmf_primitives(WmfPenLineStyle::Dash.raw(), 1);
     assert!(
@@ -5690,10 +5777,7 @@ mod tests {
     let prefix = extract_metafile_vector_prefix_with_options(
       &source.to_bytes().unwrap(),
       Some("image/wmf"),
-      RenderOptions {
-        word_emf_vector_pens: true,
-        ..RenderOptions::default()
-      },
+      word_vector_options(),
     )
     .unwrap()
     .unwrap();
@@ -5728,10 +5812,7 @@ mod tests {
   #[test]
   fn word_wmf_vector_prefix_preserves_text_records_fonts_colours_and_current_position() {
     use crate::wmf::*;
-    let options = RenderOptions {
-      word_emf_vector_pens: true,
-      ..Default::default()
-    };
+    let options = word_vector_options();
     let mut source = word_wmf_primitives(WmfPenLineStyle::Solid.raw(), 0);
     let line = WmfRecordData::LineTo(WmfPointRecord { x: 8, y: 16 })
       .to_record()
@@ -5809,10 +5890,7 @@ mod tests {
   #[test]
   fn word_wmf_vector_prefix_keeps_interleaved_paint_and_rejects_incomplete_graphics() {
     use crate::wmf::*;
-    let options = RenderOptions {
-      word_emf_vector_pens: true,
-      ..Default::default()
-    };
+    let options = word_vector_options();
     let text = WmfRecord::new(
       WmfRecordFunction::TextOut.raw(),
       vec![1, 0, b'X', 0, 2, 0, 1, 0],
@@ -5900,6 +5978,71 @@ mod tests {
   };
 
   #[test]
+  fn placeable_picture_excludes_rectangle_edges_but_keeps_line_endpoints() {
+    use crate::wmf::{WmfPointRecord, WmfRecordData, WmfRectRecord};
+    let mut source = word_wmf_primitives(WmfPenLineStyle::Solid.raw(), 1);
+    source.placeable_header = Some(
+      WmfPlaceableHeader {
+        key: crate::wmf::PLACEABLE_KEY,
+        handle: 0,
+        left: 0,
+        top: 0,
+        right: 10,
+        bottom: 20,
+        inch: 100,
+        reserved: 0,
+        checksum: 0,
+      }
+      .with_computed_checksum(),
+    );
+    source.records.splice(
+      5..7,
+      [
+        WmfRecordData::Rectangle(WmfRectRecord {
+          left: 1,
+          top: 2,
+          right: 9,
+          bottom: 18,
+        })
+        .to_record()
+        .unwrap(),
+        WmfRecordData::MoveTo(WmfPointRecord { x: 1, y: 2 })
+          .to_record()
+          .unwrap(),
+        WmfRecordData::LineTo(WmfPointRecord { x: 9, y: 2 })
+          .to_record()
+          .unwrap(),
+      ],
+    );
+    let bytes = source.to_bytes().unwrap();
+    let mut options = RenderOptions::default();
+    options.office.picture_frame = true;
+    options.office.word_vector_pens = true;
+    options.wmf.conversion_profile = Some(OFFICE_WMF_DEVICE);
+    for drawing in [
+      extract_metafile_vector_drawing_with_options(&bytes, Some("image/wmf"), options),
+      extract_powerpoint_wmf_picture_drawing(&bytes, options),
+    ] {
+      let drawing = drawing.unwrap().unwrap();
+      let MetafileVectorDraw::Fill { fill, .. } = &drawing.operations[0] else {
+        panic!()
+      };
+      let MetafileVectorDraw::Stroke {
+        subpaths, line_cap, ..
+      } = drawing.operations.last().unwrap()
+      else {
+        panic!()
+      };
+      assert_eq!(*line_cap, MetafileVectorLineCap::Round);
+      let rect = &fill.subpaths[0];
+      let line = &subpaths[0];
+      assert_eq!(line[0], rect[0]);
+      assert!((rect[2].x / line[1].x - 8.0 / 9.0).abs() < 1e-5);
+      assert!((rect[2].y / line[0].y - 17.0 / 2.0).abs() < 1e-5);
+    }
+  }
+
+  #[test]
   fn converted_word_wmf_centers_hairlines_without_stretching_their_extent() {
     let path = |width, office_emf_picture_frame| {
       let mut source = word_wmf_primitives(WmfPenLineStyle::Solid.raw(), width);
@@ -5921,9 +6064,15 @@ mod tests {
         &source.to_bytes().unwrap(),
         Some("image/wmf"),
         RenderOptions {
-          wmf_conversion_profile: Some(OFFICE_WMF_DEVICE),
-          office_emf_picture_frame,
-          word_emf_vector_pens: true,
+          wmf: WmfOptions {
+            conversion_profile: Some(OFFICE_WMF_DEVICE),
+            ..Default::default()
+          },
+          office: OfficePlayback {
+            picture_frame: office_emf_picture_frame,
+            word_vector_pens: true,
+            ..Default::default()
+          },
           ..Default::default()
         },
       )
@@ -5970,7 +6119,10 @@ mod tests {
     VectorMapping::wmf(
       &metafile,
       RenderOptions {
-        wmf_conversion_profile: office.then_some(OFFICE_WMF_DEVICE),
+        wmf: WmfOptions {
+          conversion_profile: office.then_some(OFFICE_WMF_DEVICE),
+          ..Default::default()
+        },
         ..RenderOptions::default()
       },
     )

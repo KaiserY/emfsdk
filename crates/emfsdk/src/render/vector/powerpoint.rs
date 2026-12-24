@@ -12,7 +12,7 @@ pub(super) fn realize_frame(
   options: RenderOptions,
 ) -> Option<[f32; 2]> {
   let header = metafile.placeable_header.as_ref()?;
-  let device = options.wmf_conversion_profile?;
+  let device = options.wmf.conversion_profile?;
   if header.inch == 0
     || device.dpi.contains(&0)
     || device.device_millimeters.contains(&0)
@@ -54,9 +54,7 @@ pub(super) fn realize_frame(
   map.surface_width = sx;
   map.surface_height = sy;
   interpreter.office_emf_picture_frame = true;
-  let size = [width, height];
-  interpreter.hairline_width = Some(size.map(|extent| 0.14 / extent));
-  Some(size)
+  Some([width, height])
 }
 
 // PowerPoint strokes thin pens in the form. Wider GDI pens become filled

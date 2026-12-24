@@ -23,9 +23,10 @@ is insufficient, consult upstream sources or isolate the behavior in a probe.
 
 ## Contracts
 
-- Compatible reads preserve bytes and report diagnostics. Strict validation is
-  opt-in. Test typed reconstruction and byte-exact writing, including extensions,
-  padding and unknown records. Account for compatibility fallbacks and scan errors.
+- Compatible reads preserve bytes. Use `validate` or `visit_validation_errors`
+  for conformance. Audit typed reconstruction and byte-exact writing separately,
+  including extensions, padding and unknown records. Account for fallbacks
+  and scan errors.
 - Type known fields. Preserve opaque data where reconstruction would lose bytes.
   Borrow read-only payloads. Use `SdkString::Raw/Text` for editable encoded text
   and the `bitflags` method `from_bits_retain` for unknown flag bits.
