@@ -114,6 +114,7 @@ dependencies = [
  "codepage",
  "emfsdk-derive",
  "encoding_rs",
+ "fearless_simd",
  "fontique",
  "image",
  "png",

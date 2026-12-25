@@ -20,6 +20,7 @@ bitflags = { workspace = true }
 codepage = { workspace = true }
 emfsdk-derive = { workspace = true }
 encoding_rs = { workspace = true }
+fearless_simd = { workspace = true, optional = true }
 fontique = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 png = { workspace = true, optional = true }
@@ -30,4 +31,4 @@ thiserror = { workspace = true }
 
 [features]
 default = []
-render = ["dep:fontique", "dep:image", "dep:png", "dep:skrifa", "dep:tiny-skia-path", "dep:vello_cpu"]
+render = ["dep:fearless_simd", "dep:fontique", "dep:image", "dep:png", "dep:skrifa", "dep:tiny-skia-path", "dep:vello_cpu"]

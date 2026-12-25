@@ -1,6 +1,7 @@
 //! Optional conformance checks. Reading, serialization and playback do not run these.
 use std::ops::ControlFlow;
 
+use crate::emfplus::{EmfPlusObjectAssembler, EmfPlusRecord, EmfPlusRecordType};
 use crate::{EmfRecordData, EmrComment, Error, Metafile, Result, SdkSize};
 
 /// Stable categories for callers that count issues or reject selected inputs.
@@ -112,16 +113,105 @@ fn structure(visit: &mut Visitor<'_>, offset: u64, result: Result<()>) -> Contro
   ControlFlow::Continue(())
 }
 
+// The last fragment has C clear, just like an unfragmented object. Only the
+// stream knows which interpretation is correct (MS-EMFPLUS 2.3.5.1).
+#[derive(Default)]
+struct Objects {
+  assembler: EmfPlusObjectAssembler,
+  start: Option<(ValidationLocation, u64)>,
+}
+
+impl Objects {
+  fn finish(&mut self, visit: &mut Visitor<'_>) -> ControlFlow<()> {
+    if let Some((location, offset)) = self.start.take() {
+      let assembler = std::mem::take(&mut self.assembler);
+      if let Err(source) = assembler.finish() {
+        return visit(ValidationError {
+          kind: ValidationErrorKind::InvalidStructure,
+          location,
+          offset,
+          source,
+        });
+      }
+    }
+    ControlFlow::Continue(())
+  }
+
+  fn validate(
+    &mut self,
+    visit: &mut Visitor<'_>,
+    location: ValidationLocation,
+    offset: u64,
+    child: EmfPlusRecord,
+  ) -> ControlFlow<()> {
+    match child.record_kind() {
+      Some(EmfPlusRecordType::Object) => {
+        let assembled = child
+          .as_ref()
+          .validate_typed_layout()
+          .and_then(|()| child.into_object_fragment())
+          .and_then(|fragment| self.assembler.assemble(fragment, true));
+        match assembled {
+          Ok(None) => {
+            self.start.get_or_insert((location, offset));
+          }
+          Ok(Some(object)) => {
+            self.start = None;
+            record(
+              visit,
+              location,
+              offset,
+              object.parse_object_data(),
+              |data| data.validate_strict(),
+            )?;
+          }
+          Err(source) => {
+            let kind = if self.start.is_some() {
+              ValidationErrorKind::InvalidStructure
+            } else {
+              ValidationErrorKind::InvalidRecord
+            };
+            *self = Self::default();
+            visit(ValidationError {
+              kind,
+              location,
+              offset,
+              source,
+            })?;
+          }
+        }
+        return ControlFlow::Continue(());
+      }
+      Some(EmfPlusRecordType::Header | EmfPlusRecordType::Eof) => self.finish(visit)?,
+      _ => {}
+    }
+    record(visit, location, offset, child.parse_data(), |data| {
+      data.validate_strict()
+    })?;
+    ControlFlow::Continue(())
+  }
+}
+
 fn validate(file: &Metafile, visit: &mut Visitor<'_>) -> ControlFlow<()> {
   let mut offset = 0;
   let trailing = match file {
     Metafile::Emf(emf) => {
+      let mut objects = Objects::default();
       for (index, item) in emf.records.iter().enumerate() {
         let location = ValidationLocation::Emf {
           index,
           record_type: item.record_type,
         };
-        if let Some(EmfRecordData::Comment(EmrComment::EmfPlus { records, .. })) = record(
+        if let Some(result) = item.as_ref().check_fixed_record() {
+          if let Err(source) = result {
+            visit(ValidationError {
+              kind: ValidationErrorKind::InvalidRecord,
+              location,
+              offset,
+              source,
+            })?;
+          }
+        } else if let Some(EmfRecordData::Comment(EmrComment::EmfPlus { records, .. })) = record(
           visit,
           location,
           offset,
@@ -130,20 +220,20 @@ fn validate(file: &Metafile, visit: &mut Visitor<'_>) -> ControlFlow<()> {
         )? {
           // EMR_COMMENT header, DataSize and CommentIdentifier.
           let mut nested_offset = offset + 16;
-          for (nested, child) in records.iter().enumerate() {
+          for (nested, child) in records.into_iter().enumerate() {
             let location = ValidationLocation::EmfPlus {
               comment_index: index,
               index: nested,
               record_type: child.record_type,
             };
-            record(visit, location, nested_offset, child.parse_data(), |data| {
-              data.validate_strict()
-            })?;
-            nested_offset += child.sdk_size();
+            let size = child.sdk_size();
+            objects.validate(visit, location, nested_offset, child)?;
+            nested_offset += size;
           }
         }
         offset += item.sdk_size();
       }
+      objects.finish(visit)?;
       structure(visit, 0, emf.validate_header_metrics())?;
       &emf.trailing_data
     }

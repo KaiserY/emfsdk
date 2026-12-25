@@ -243,7 +243,7 @@ impl EmfPlusRecordFlags {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SdkEnum)]
-#[sdk(repr = "u16")]
+#[sdk(repr = "u16", variants)]
 pub enum EmfPlusRecordType {
   Header = 0x4001,
   Eof = 0x4002,
@@ -1192,10 +1192,48 @@ impl EmfPlusObjectAssembler {
     &mut self,
     fragment: EmfPlusObjectRecordData,
   ) -> Result<Option<EmfPlusObjectRecordData>> {
-    self.assemble(fragment, true, |object| {
+    let complete = self.assemble(fragment, true)?;
+    if let Some(object) = &complete {
       object.parse_object_data()?;
-      Ok(object)
-    })
+    }
+    Ok(complete)
+  }
+
+  /// Rebuild records in stream order, including the terminal piece of a
+  /// continued object. Keep this assembler across EMR_COMMENT boundaries
+  /// and call [Self::finish] when the stream ends.
+  pub fn rebuild_typed(&mut self, record: EmfPlusRecordRef<'_>) -> Result<EmfPlusRecord> {
+    match record.record_kind() {
+      Some(EmfPlusRecordType::Object) => {
+        record.validate_typed_layout()?;
+        let fragment = record.object_fragment()?;
+        let flags = fragment.flags().bits();
+        let total_object_size = fragment.total_object_size;
+        let data = if self.pending.is_none() && !fragment.continues {
+          fragment.parse_object_data()?;
+          fragment.object_data
+        } else {
+          // Some producers set C on the last chunk. Preserve the encoding here
+          // and report the extra flag during explicit validation.
+          if let Some(complete) = self.assemble(fragment, false)? {
+            complete.parse_object_data()?;
+          }
+          record.data.to_vec()
+        };
+        Ok(EmfPlusRecord {
+          record_type: EmfPlusRecordType::Object.raw(),
+          flags,
+          total_object_size,
+          data,
+          padding: Vec::new(),
+        })
+      }
+      Some(EmfPlusRecordType::Header | EmfPlusRecordType::Eof) => {
+        self.finish()?;
+        record.rebuild_typed()
+      }
+      _ => record.rebuild_typed(),
+    }
   }
 
   /// Assemble the next fragment for playback and return its object-table
@@ -1206,22 +1244,22 @@ impl EmfPlusObjectAssembler {
     &mut self,
     fragment: EmfPlusObjectRecordData,
   ) -> Result<Option<(u8, EmfPlusObjectData)>> {
-    self.assemble(fragment, false, |object| {
-      Ok((object.object_id, object.parse_object_data_relaxed()?))
-    })
+    self
+      .assemble(fragment, false)?
+      .map(|object| Ok((object.object_id, object.parse_object_data_relaxed()?)))
+      .transpose()
   }
 
-  fn assemble<T>(
+  pub(crate) fn assemble(
     &mut self,
     fragment: EmfPlusObjectRecordData,
     require_terminal_flag: bool,
-    decode: impl FnOnce(EmfPlusObjectRecordData) -> Result<T>,
-  ) -> Result<Option<T>> {
+  ) -> Result<Option<EmfPlusObjectRecordData>> {
     validate_emf_plus_object_fragment(&fragment)?;
 
     if self.pending.is_none() {
       if !fragment.continues {
-        return decode(fragment).map(Some);
+        return Ok(Some(fragment));
       }
       let total_object_size = fragment.total_object_size.ok_or_else(|| {
         Error::invalid(
@@ -1261,13 +1299,13 @@ impl EmfPlusObjectAssembler {
         "EmfPlusObject continuation TotalObjectSize changed",
       ));
     }
-    pending.object_data.extend_from_slice(&fragment.object_data);
-    if pending.object_data.len() > pending.total_object_size {
+    if fragment.object_data.len() > pending.total_object_size - pending.object_data.len() {
       return Err(Error::invalid(
         0,
         "EmfPlusObject continuation exceeds TotalObjectSize",
       ));
     }
+    pending.object_data.extend_from_slice(&fragment.object_data);
     // Some GDI+ recordings keep C set even on the last fragment.
     // MS-EMFPLUS 2.3.5.1 also specifies TotalObjectSize as the boundary.
     // Honor the size on playback while retaining the strict flag check.
@@ -1297,7 +1335,7 @@ impl EmfPlusObjectAssembler {
       total_object_size: None,
       object_data: pending.object_data,
     };
-    decode(complete).map(Some)
+    Ok(Some(complete))
   }
 
   pub fn finish(&self) -> Result<()> {
@@ -1313,6 +1351,14 @@ impl EmfPlusObjectAssembler {
 }
 
 impl EmfPlusObjectRecordData {
+  fn flags(&self) -> EmfPlusRecordFlags {
+    EmfPlusRecordFlags::from_bits_retain(
+      u16::from(self.object_id)
+        | (u16::from(self.object_type_raw) << 8)
+        | if self.continues { 0x8000 } else { 0 },
+    )
+  }
+
   pub fn object_type(&self) -> Option<EmfPlusObjectType> {
     EmfPlusObjectType::from_raw(u16::from(self.object_type_raw))
   }
@@ -4892,19 +4938,7 @@ impl EmfPlusRecord {
   }
 
   pub fn object_fragment(&self) -> Result<EmfPlusObjectRecordData> {
-    if self.record_kind() != Some(EmfPlusRecordType::Object) {
-      return Err(Error::invalid(0, "EMF+ record is not an EmfPlusObject"));
-    }
-    let flags = self.flags();
-    let fragment = EmfPlusObjectRecordData {
-      object_id: flags.object_id(),
-      object_type_raw: flags.object_type_raw(),
-      continues: flags.object_continues(),
-      total_object_size: self.total_object_size,
-      object_data: self.data.clone(),
-    };
-    validate_emf_plus_object_fragment(&fragment)?;
-    Ok(fragment)
+    self.as_ref().object_fragment()
   }
 
   pub fn into_object_fragment(self) -> Result<EmfPlusObjectRecordData> {
@@ -5000,14 +5034,18 @@ impl<'a> EmfPlusRecordRef<'a> {
     self.parse_data_with_validation(false)
   }
 
-  fn parse_data_with_validation(self, validate_semantics: bool) -> Result<EmfPlusRecordData<'a>> {
+  pub(crate) fn validate_typed_layout(self) -> Result<()> {
     if !self.data.len().is_multiple_of(4) || !self.padding.is_empty() {
       return Err(Error::invalid(
         0,
         "EMF+ typed record requires 32-bit-aligned DataSize with no outer padding",
       ));
     }
-    validate_emf_plus_fixed_payload_shape(self.record_kind(), self.data.len(), self.padding.len())?;
+    validate_emf_plus_fixed_payload_shape(self.record_kind(), self.data.len(), self.padding.len())
+  }
+
+  fn parse_data_with_validation(self, validate_semantics: bool) -> Result<EmfPlusRecordData<'a>> {
+    self.validate_typed_layout()?;
     let mut reader = Reader::new(std::io::Cursor::new(self.data));
     let flags = self.flags();
 
@@ -5043,7 +5081,8 @@ impl<'a> EmfPlusRecordRef<'a> {
       Some(EmfPlusRecordType::Clear) => {
         EmfPlusRecordData::Clear(read_exact_object(self.data, "EmfPlusClear")?)
       }
-      Some(EmfPlusRecordType::FillRects) if self.data.len() >= 8 => {
+      Some(EmfPlusRecordType::FillRects) => {
+        require_payload(self.data, 8)?;
         let brush = if flags.contains(EmfPlusRecordFlags::SOLID_COLOR) {
           EmfPlusBrushRef::Color(EmfPlusArgb::read_from(&mut reader)?)
         } else {
@@ -5054,7 +5093,8 @@ impl<'a> EmfPlusRecordRef<'a> {
         let rects = read_rects(&mut reader, count, flags, self.data.len() as u64)?;
         EmfPlusRecordData::FillRects(EmfPlusFillRectsData { brush, rects })
       }
-      Some(EmfPlusRecordType::DrawRects) if self.data.len() >= 4 => {
+      Some(EmfPlusRecordType::DrawRects) => {
+        require_payload(self.data, 4)?;
         let count = reader.read_u32()? as usize;
         require_count_at_least(count, 1, "EmfPlusDrawRects rect")?;
         let rects = read_rects(&mut reader, count, flags, self.data.len() as u64)?;
@@ -5063,7 +5103,8 @@ impl<'a> EmfPlusRecordRef<'a> {
           rects,
         })
       }
-      Some(EmfPlusRecordType::FillPolygon) if self.data.len() >= 8 => {
+      Some(EmfPlusRecordType::FillPolygon) => {
+        require_payload(self.data, 8)?;
         let brush = read_brush_ref(&mut reader, flags)?;
         let count = reader.read_u32()? as usize;
         require_count_at_least(count, 3, "EmfPlusFillPolygon point")?;
@@ -5076,7 +5117,8 @@ impl<'a> EmfPlusRecordRef<'a> {
         )?;
         EmfPlusRecordData::FillPolygon(EmfPlusFillPolygonData { brush, points })
       }
-      Some(EmfPlusRecordType::DrawLines) if self.data.len() >= 4 => {
+      Some(EmfPlusRecordType::DrawLines) => {
+        require_payload(self.data, 4)?;
         let count = reader.read_u32()? as usize;
         require_count_at_least(count, 2, "EmfPlusDrawLines point")?;
         let points = read_points(&mut reader, count, flags, self.data.len() as u64)?;
@@ -5092,19 +5134,22 @@ impl<'a> EmfPlusRecordRef<'a> {
           points,
         })
       }
-      Some(EmfPlusRecordType::FillEllipse) if self.data.len() >= 12 => {
+      Some(EmfPlusRecordType::FillEllipse) => {
+        require_payload(self.data, 12)?;
         let brush = read_brush_ref(&mut reader, flags)?;
         let rect = read_single_rect(&mut reader, flags, self.data.len() as u64)?;
         EmfPlusRecordData::FillEllipse(EmfPlusFillRectShapeData { brush, rect })
       }
-      Some(EmfPlusRecordType::DrawEllipse) if self.data.len() >= 8 => {
+      Some(EmfPlusRecordType::DrawEllipse) => {
+        require_payload(self.data, 8)?;
         let rect = read_single_rect(&mut reader, flags, self.data.len() as u64)?;
         EmfPlusRecordData::DrawEllipse(EmfPlusDrawRectShapeData {
           pen_id: flags.object_id(),
           rect,
         })
       }
-      Some(EmfPlusRecordType::FillPie) if self.data.len() >= 20 => {
+      Some(EmfPlusRecordType::FillPie) => {
+        require_payload(self.data, 20)?;
         let brush = read_brush_ref(&mut reader, flags)?;
         let start_angle = reader.read_f32()?;
         let sweep_angle = reader.read_f32()?;
@@ -5116,7 +5161,8 @@ impl<'a> EmfPlusRecordRef<'a> {
           rect,
         })
       }
-      Some(EmfPlusRecordType::DrawPie) if self.data.len() >= 16 => {
+      Some(EmfPlusRecordType::DrawPie) => {
+        require_payload(self.data, 16)?;
         let start_angle = reader.read_f32()?;
         let sweep_angle = reader.read_f32()?;
         let rect = read_single_rect(&mut reader, flags, self.data.len() as u64)?;
@@ -5127,7 +5173,8 @@ impl<'a> EmfPlusRecordRef<'a> {
           rect,
         })
       }
-      Some(EmfPlusRecordType::DrawArc) if self.data.len() >= 16 => {
+      Some(EmfPlusRecordType::DrawArc) => {
+        require_payload(self.data, 16)?;
         let start_angle = reader.read_f32()?;
         let sweep_angle = reader.read_f32()?;
         let rect = read_single_rect(&mut reader, flags, self.data.len() as u64)?;
@@ -5138,25 +5185,22 @@ impl<'a> EmfPlusRecordRef<'a> {
           rect,
         })
       }
-      Some(EmfPlusRecordType::FillRegion) if self.data.len() == 4 => {
+      Some(EmfPlusRecordType::FillRegion) => {
         EmfPlusRecordData::FillRegion(EmfPlusBrushObjectData {
           object_id: flags.object_id(),
           brush: read_brush_ref(&mut reader, flags)?,
         })
       }
-      Some(EmfPlusRecordType::FillPath) if self.data.len() == 4 => {
-        EmfPlusRecordData::FillPath(EmfPlusBrushObjectData {
-          object_id: flags.object_id(),
-          brush: read_brush_ref(&mut reader, flags)?,
-        })
-      }
-      Some(EmfPlusRecordType::DrawPath) if self.data.len() == 4 => {
-        EmfPlusRecordData::DrawPath(EmfPlusDrawObjectData {
-          object_id: flags.object_id(),
-          pen_id: object_id_u8(reader.read_u32()?, "EmfPlusDrawPath PenId")?,
-        })
-      }
-      Some(EmfPlusRecordType::FillClosedCurve) if self.data.len() >= 12 => {
+      Some(EmfPlusRecordType::FillPath) => EmfPlusRecordData::FillPath(EmfPlusBrushObjectData {
+        object_id: flags.object_id(),
+        brush: read_brush_ref(&mut reader, flags)?,
+      }),
+      Some(EmfPlusRecordType::DrawPath) => EmfPlusRecordData::DrawPath(EmfPlusDrawObjectData {
+        object_id: flags.object_id(),
+        pen_id: object_id_u8(reader.read_u32()?, "EmfPlusDrawPath PenId")?,
+      }),
+      Some(EmfPlusRecordType::FillClosedCurve) => {
+        require_payload(self.data, 12)?;
         let brush = read_brush_ref(&mut reader, flags)?;
         let tension = reader.read_f32()?;
         let count = reader.read_u32()? as usize;
@@ -5175,7 +5219,8 @@ impl<'a> EmfPlusRecordRef<'a> {
           points,
         })
       }
-      Some(EmfPlusRecordType::DrawClosedCurve) if self.data.len() >= 8 => {
+      Some(EmfPlusRecordType::DrawClosedCurve) => {
+        require_payload(self.data, 8)?;
         let tension = reader.read_f32()?;
         let count = reader.read_u32()? as usize;
         require_count_at_least(count, 3, "EmfPlusDrawClosedCurve point")?;
@@ -5192,7 +5237,8 @@ impl<'a> EmfPlusRecordRef<'a> {
           points,
         })
       }
-      Some(EmfPlusRecordType::DrawCurve) if self.data.len() >= 16 => {
+      Some(EmfPlusRecordType::DrawCurve) => {
+        require_payload(self.data, 16)?;
         let tension = reader.read_f32()?;
         let offset = reader.read_u32()?;
         let num_segments = reader.read_u32()?;
@@ -5213,7 +5259,8 @@ impl<'a> EmfPlusRecordRef<'a> {
           points,
         })
       }
-      Some(EmfPlusRecordType::DrawBeziers) if self.data.len() >= 4 => {
+      Some(EmfPlusRecordType::DrawBeziers) => {
+        require_payload(self.data, 4)?;
         let count = reader.read_u32()? as usize;
         validate_draw_beziers_point_count(count)?;
         let points = read_points(&mut reader, count, flags, self.data.len() as u64)?;
@@ -5228,7 +5275,8 @@ impl<'a> EmfPlusRecordRef<'a> {
           points,
         })
       }
-      Some(EmfPlusRecordType::DrawImage) if self.data.len() >= 28 => {
+      Some(EmfPlusRecordType::DrawImage) => {
+        require_payload(self.data, 28)?;
         let image_attributes_id = reader.read_u32()?;
         let src_unit = reader.read_i32()?;
         let src_rect = RectF::read_from(&mut reader)?;
@@ -5241,7 +5289,8 @@ impl<'a> EmfPlusRecordRef<'a> {
           dest_rect,
         })
       }
-      Some(EmfPlusRecordType::DrawImagePoints) if self.data.len() >= 28 => {
+      Some(EmfPlusRecordType::DrawImagePoints) => {
+        require_payload(self.data, 28)?;
         let image_attributes_id = reader.read_u32()?;
         let src_unit = reader.read_i32()?;
         let src_rect = RectF::read_from(&mut reader)?;
@@ -5268,7 +5317,8 @@ impl<'a> EmfPlusRecordRef<'a> {
           points,
         })
       }
-      Some(EmfPlusRecordType::DrawString) if self.data.len() >= 28 => {
+      Some(EmfPlusRecordType::DrawString) => {
+        require_payload(self.data, 28)?;
         let brush = read_brush_ref(&mut reader, flags)?;
         let format_id = reader.read_u32()?;
         let length = reader.read_u32()? as usize;
@@ -5430,7 +5480,8 @@ impl<'a> EmfPlusRecordRef<'a> {
       Some(EmfPlusRecordType::SetPageTransform) => EmfPlusRecordData::SetPageTransform(
         read_exact_object(self.data, "EmfPlusSetPageTransform")?,
       ),
-      Some(EmfPlusRecordType::DrawDriverString) if self.data.len() >= 16 => {
+      Some(EmfPlusRecordType::DrawDriverString) => {
+        require_payload(self.data, 16)?;
         let brush = read_brush_ref(&mut reader, flags)?;
         let driver_string_options_flags = reader.read_u32()?;
         let matrix_present = reader.read_u32()?;
@@ -5513,7 +5564,8 @@ impl<'a> EmfPlusRecordRef<'a> {
         ensure_empty_data(self.data, "EmfPlusStrokeFillPath")?;
         EmfPlusRecordData::StrokeFillPath
       }
-      Some(EmfPlusRecordType::SerializableObject) if self.data.len() >= 20 => {
+      Some(EmfPlusRecordType::SerializableObject) => {
+        require_payload(self.data, 20)?;
         let object_guid = reader.read_array::<16>()?;
         let buffer_size = reader.read_u32()? as usize;
         ensure_remaining(
@@ -5533,7 +5585,8 @@ impl<'a> EmfPlusRecordRef<'a> {
           buffer,
         })
       }
-      Some(EmfPlusRecordType::SetTsGraphics) if self.data.len() >= 36 => {
+      Some(EmfPlusRecordType::SetTsGraphics) => {
+        require_payload(self.data, 36)?;
         let anti_alias_mode = reader.read_u8()?;
         let text_render_hint = reader.read_u8()?;
         let compositing_mode = reader.read_u8()?;
@@ -5578,12 +5631,6 @@ impl<'a> EmfPlusRecordRef<'a> {
       }
       Some(EmfPlusRecordType::SetTsClip) => {
         EmfPlusRecordData::SetTsClip(EmfPlusSetTsClipData::read_data(self.flags, self.data)?)
-      }
-      Some(_) => {
-        return Err(Error::invalid(
-          0,
-          "known EMF+ record data does not match its record type",
-        ));
       }
       None => EmfPlusRecordData::Unknown(self),
     };
@@ -6065,67 +6112,7 @@ impl EmfPlusRecordData<'_> {
   }
 
   pub fn record_kind(&self) -> Option<EmfPlusRecordType> {
-    match self {
-      Self::Header(_) => Some(EmfPlusRecordType::Header),
-      Self::Eof => Some(EmfPlusRecordType::Eof),
-      Self::Comment(_) => Some(EmfPlusRecordType::Comment),
-      Self::GetDc => Some(EmfPlusRecordType::GetDc),
-      Self::MultiFormatStart(_) => Some(EmfPlusRecordType::MultiFormatStart),
-      Self::MultiFormatSection(_) => Some(EmfPlusRecordType::MultiFormatSection),
-      Self::MultiFormatEnd(_) => Some(EmfPlusRecordType::MultiFormatEnd),
-      Self::Object(_) => Some(EmfPlusRecordType::Object),
-      Self::Clear(_) => Some(EmfPlusRecordType::Clear),
-      Self::FillRects(_) => Some(EmfPlusRecordType::FillRects),
-      Self::DrawRects(_) => Some(EmfPlusRecordType::DrawRects),
-      Self::FillPolygon(_) => Some(EmfPlusRecordType::FillPolygon),
-      Self::DrawLines(_) => Some(EmfPlusRecordType::DrawLines),
-      Self::FillEllipse(_) => Some(EmfPlusRecordType::FillEllipse),
-      Self::DrawEllipse(_) => Some(EmfPlusRecordType::DrawEllipse),
-      Self::FillPie(_) => Some(EmfPlusRecordType::FillPie),
-      Self::DrawPie(_) => Some(EmfPlusRecordType::DrawPie),
-      Self::DrawArc(_) => Some(EmfPlusRecordType::DrawArc),
-      Self::FillRegion(_) => Some(EmfPlusRecordType::FillRegion),
-      Self::FillPath(_) => Some(EmfPlusRecordType::FillPath),
-      Self::DrawPath(_) => Some(EmfPlusRecordType::DrawPath),
-      Self::FillClosedCurve(_) => Some(EmfPlusRecordType::FillClosedCurve),
-      Self::DrawClosedCurve(_) => Some(EmfPlusRecordType::DrawClosedCurve),
-      Self::DrawCurve(_) => Some(EmfPlusRecordType::DrawCurve),
-      Self::DrawBeziers(_) => Some(EmfPlusRecordType::DrawBeziers),
-      Self::DrawImage(_) => Some(EmfPlusRecordType::DrawImage),
-      Self::DrawImagePoints(_) => Some(EmfPlusRecordType::DrawImagePoints),
-      Self::DrawString(_) => Some(EmfPlusRecordType::DrawString),
-      Self::ResetClip => Some(EmfPlusRecordType::ResetClip),
-      Self::SetClipRect(_) => Some(EmfPlusRecordType::SetClipRect),
-      Self::SetClipPath(_) => Some(EmfPlusRecordType::SetClipPath),
-      Self::SetClipRegion(_) => Some(EmfPlusRecordType::SetClipRegion),
-      Self::OffsetClip(_) => Some(EmfPlusRecordType::OffsetClip),
-      Self::SetRenderingOrigin(_) => Some(EmfPlusRecordType::SetRenderingOrigin),
-      Self::SetAntiAliasMode(_) => Some(EmfPlusRecordType::SetAntiAliasMode),
-      Self::SetTextRenderingHint(_) => Some(EmfPlusRecordType::SetTextRenderingHint),
-      Self::SetTextContrast(_) => Some(EmfPlusRecordType::SetTextContrast),
-      Self::SetInterpolationMode(_) => Some(EmfPlusRecordType::SetInterpolationMode),
-      Self::SetPixelOffsetMode(_) => Some(EmfPlusRecordType::SetPixelOffsetMode),
-      Self::SetCompositingMode(_) => Some(EmfPlusRecordType::SetCompositingMode),
-      Self::SetCompositingQuality(_) => Some(EmfPlusRecordType::SetCompositingQuality),
-      Self::Save(_) => Some(EmfPlusRecordType::Save),
-      Self::Restore(_) => Some(EmfPlusRecordType::Restore),
-      Self::BeginContainer(_) => Some(EmfPlusRecordType::BeginContainer),
-      Self::BeginContainerNoParams(_) => Some(EmfPlusRecordType::BeginContainerNoParams),
-      Self::EndContainer(_) => Some(EmfPlusRecordType::EndContainer),
-      Self::SetWorldTransform(_) => Some(EmfPlusRecordType::SetWorldTransform),
-      Self::ResetWorldTransform => Some(EmfPlusRecordType::ResetWorldTransform),
-      Self::MultiplyWorldTransform(_) => Some(EmfPlusRecordType::MultiplyWorldTransform),
-      Self::TranslateWorldTransform(_) => Some(EmfPlusRecordType::TranslateWorldTransform),
-      Self::ScaleWorldTransform(_) => Some(EmfPlusRecordType::ScaleWorldTransform),
-      Self::RotateWorldTransform(_) => Some(EmfPlusRecordType::RotateWorldTransform),
-      Self::SetPageTransform(_) => Some(EmfPlusRecordType::SetPageTransform),
-      Self::DrawDriverString(_) => Some(EmfPlusRecordType::DrawDriverString),
-      Self::StrokeFillPath => Some(EmfPlusRecordType::StrokeFillPath),
-      Self::SerializableObject(_) => Some(EmfPlusRecordType::SerializableObject),
-      Self::SetTsGraphics(_) => Some(EmfPlusRecordType::SetTsGraphics),
-      Self::SetTsClip(_) => Some(EmfPlusRecordType::SetTsClip),
-      Self::Unknown(record) => record.record_kind(),
-    }
+    EmfPlusRecordType::from_raw(self.record_type())
   }
 
   pub fn sdk_size(&self) -> u64 {
@@ -6199,20 +6186,7 @@ impl EmfPlusRecordData<'_> {
 
   fn record_flags(&self, flags: EmfPlusRecordFlags) -> Result<EmfPlusRecordFlags> {
     Ok(match self {
-      Self::Object(value) => {
-        validate_object_id_u8(value.object_id, "EmfPlusObject ObjectID")?;
-        match value.object_type() {
-          Some(EmfPlusObjectType::Invalid) | None => {
-            return Err(Error::invalid(0, "EmfPlusObject ObjectType is invalid"));
-          }
-          Some(_) => {}
-        }
-        EmfPlusRecordFlags::from_bits_retain(
-          u16::from(value.object_id)
-            | (u16::from(value.object_type_raw) << 8)
-            | if value.continues { 0x8000 } else { 0 },
-        )
-      }
+      Self::Object(value) => value.flags(),
       Self::FillRects(value) => {
         let next = set_brush_flags_checked(
           EmfPlusRecordFlags::empty(),
@@ -6426,6 +6400,16 @@ fn ensure_reader_end<R: std::io::Read + std::io::Seek>(
     return Err(Error::invalid(
       position,
       format!("{name} record has trailing data"),
+    ));
+  }
+  Ok(())
+}
+
+fn require_payload(data: &[u8], minimum: usize) -> Result<()> {
+  if data.len() < minimum {
+    return Err(Error::invalid(
+      0,
+      "known EMF+ record data does not match its record type",
     ));
   }
   Ok(())

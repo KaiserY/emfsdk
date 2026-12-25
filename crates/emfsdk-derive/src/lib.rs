@@ -171,15 +171,13 @@ fn sdk_validate(input: &DeriveInput) -> syn::Result<Option<Path>> {
 
 fn expand_sdk_enum(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream> {
   let name = &input.ident;
-  let repr = sdk_repr(input)?;
-  let size = integer_size_by_name(&repr).ok_or_else(|| {
+  let (repr, list_variants) = sdk_enum_options(input)?;
+  integer_size_by_name(&repr).ok_or_else(|| {
     syn::Error::new(
       input.span(),
       "SdkEnum repr must be one of u8/i8/u16/i16/u32/i32/u64/i64",
     )
   })?;
-  let read_method = format_ident!("read_{repr}");
-  let write_method = format_ident!("write_{repr}");
 
   let variants = match &input.data {
     Data::Enum(data) => &data.variants,
@@ -193,7 +191,6 @@ fn expand_sdk_enum(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream>
 
   let repr_ident = format_ident!("{repr}");
   let mut from_arms = Vec::new();
-  let mut raw_arms = Vec::new();
 
   for variant in variants {
     if !matches!(variant.fields, Fields::Unit) {
@@ -213,10 +210,19 @@ fn expand_sdk_enum(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream>
 
     from_arms
       .push(quote! { value if value == (#expr as #repr_ident) => Some(Self::#variant_ident) });
-    raw_arms.push(quote! { Self::#variant_ident => #expr as #repr_ident });
   }
 
+  let variant_list = list_variants.then(|| {
+    let names = variants.iter().map(|variant| &variant.ident);
+    quote! {
+      impl #name {
+        /// All declared values in definition order.
+        pub const VARIANTS: &'static [Self] = &[#(Self::#names),*];
+      }
+    }
+  });
   Ok(quote! {
+      #variant_list
       impl ::emfsdk::common::SdkEnumValue for #name {
           type Repr = #repr_ident;
 
@@ -228,52 +234,27 @@ fn expand_sdk_enum(input: &DeriveInput) -> syn::Result<proc_macro2::TokenStream>
           }
 
           fn raw(self) -> Self::Repr {
-              match self {
-                  #(#raw_arms,)*
-              }
+              self as Self::Repr
           }
       }
 
-      impl ::emfsdk::common::SdkRead for #name {
-          fn read_from<R: ::std::io::Read + ::std::io::Seek>(
-              reader: &mut ::emfsdk::common::Reader<R>,
-          ) -> ::emfsdk::common::Result<Self> {
-              let offset = reader.position()?;
-              let value = reader.#read_method()?;
-              <Self as ::emfsdk::common::SdkEnumValue>::from_raw(value).ok_or_else(|| {
-                  ::emfsdk::common::Error::invalid(
-                      offset,
-                      format!("invalid {} enum value: {}", stringify!(#name), value),
-                  )
-              })
-          }
-      }
-
-      impl ::emfsdk::common::SdkWrite for #name {
-          fn write_to<W: ::std::io::Write>(
-              &self,
-              writer: &mut ::emfsdk::common::Writer<W>,
-          ) -> ::emfsdk::common::Result<()> {
-              writer.#write_method(<Self as ::emfsdk::common::SdkEnumValue>::raw(*self))
-          }
-      }
-
-      impl ::emfsdk::common::SdkSize for #name {
-          fn sdk_size(&self) -> u64 {
-              #size
-          }
+      impl ::emfsdk::common::DerivedEnum for #name {
+          const NAME: &'static str = stringify!(#name);
       }
   })
 }
 
-fn sdk_repr(input: &DeriveInput) -> syn::Result<String> {
+fn sdk_enum_options(input: &DeriveInput) -> syn::Result<(String, bool)> {
+  let mut repr = None;
+  let mut list_variants = false;
   for attr in &input.attrs {
     if !attr.path().is_ident("sdk") {
       continue;
     }
-    let mut repr = None;
     attr.parse_nested_meta(|meta| {
-      if meta.path.is_ident("repr") {
+      if meta.path.is_ident("variants") {
+        list_variants = true;
+      } else if meta.path.is_ident("repr") {
         let value = meta.value()?;
         if value.peek(Lit) {
           let lit: Lit = value.parse()?;
@@ -293,11 +274,10 @@ fn sdk_repr(input: &DeriveInput) -> syn::Result<String> {
       }
       Ok(())
     })?;
-    if let Some(repr) = repr {
-      return Ok(repr);
-    }
   }
-
+  if let Some(repr) = repr {
+    return Ok((repr, list_variants));
+  }
   Err(syn::Error::new(
     input.span(),
     "SdkEnum requires #[sdk(repr = \"u32\")]",

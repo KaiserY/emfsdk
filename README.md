@@ -52,6 +52,7 @@ required.
 values and bounded extensions. Call `refresh_header_metrics()` after editing
 records to update derived sizes and counts and the placeable WMF checksum.
 Writing leaves the header unchanged unless you request this update.
+Validation checks for one terminal EOF even after the metrics are refreshed.
 
 Call `validate()` to collect conformance issues. Each issue includes its
 category, file or record location, byte offset in the current layout and
@@ -62,6 +63,12 @@ In 0.4 these checks replace the top-level strict reader and compatibility
 diagnostics. Unknown records remain opaque. To audit typed reconstruction,
 compare each `rebuild_typed()` result with its source record separately.
 Validation does not reserialize the input.
+
+For EMF+ objects split across comments, use one
+`emfsdk::emfplus::EmfPlusObjectAssembler` per stream. Pass every EMF+ record
+to `assembler.rebuild_typed(record.as_ref())` in order and call
+`assembler.finish()` at the end. Reconstruction preserves a producer's
+continuation flag on the last chunk. Validation reports that extra flag.
 
 ## Rendering
 

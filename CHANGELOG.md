@@ -8,6 +8,10 @@
   separately with `rebuild_typed`. Static invalid-data messages are borrowed.
 - Added `refresh_header_metrics` for edited EMF and WMF files. Preserved
   additional WMF escape and SETRELABS payloads through typed reconstruction.
+- Checked terminal EOF records after edits and continued EMF+ objects across
+  comments. Use `EmfPlusObjectAssembler::rebuild_typed` for split objects.
+- Shared enum codecs, reduced EMF scan and write overhead, and accelerated
+  BGR and BGRX bitmap conversion with optional SIMD in the renderer.
 - Grouped `RenderOptions` into device, lifted layer, WMF and Office settings.
   Moved embedded WMF drawing extraction to
   `EmfPicture::powerpoint_embedded_wmf`. Reuse the same view for drawing,

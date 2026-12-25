@@ -605,7 +605,7 @@ pub enum EmrStockObject {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SdkEnum)]
-#[sdk(repr = "u32")]
+#[sdk(repr = "u32", variants)]
 pub enum EmfRecordType {
   Header = 0x0000_0001,
   PolyBezier = 0x0000_0002,
@@ -735,12 +735,46 @@ pub struct EmfRecordRef<'a> {
 }
 
 impl<'a> EmfRecordRef<'a> {
+  /// Decode one bounded record. File scanning additionally enforces DWORD
+  /// alignment and a complete header-to-EOF sequence.
+  #[inline]
+  pub(crate) fn from_prefix(bytes: &'a [u8], offset: usize) -> Result<Self> {
+    let Some((header, rest)) = bytes.split_first_chunk::<8>() else {
+      return Err(Error::invalid(
+        offset as u64,
+        "EMF record header is truncated",
+      ));
+    };
+    let record_type = u32::from_le_bytes(header[..4].try_into().unwrap());
+    let size = u32::from_le_bytes(header[4..].try_into().unwrap()) as usize;
+    let len = size
+      .checked_sub(8)
+      .ok_or_else(|| Error::invalid(offset as u64, "EMF record size is smaller than its header"))?;
+    let data = rest
+      .get(..len)
+      .ok_or_else(|| Error::invalid(offset as u64, "EMF record extends past end of file"))?;
+    Ok(Self { record_type, data })
+  }
+
   pub fn record_kind(&self) -> Option<EmfRecordType> {
     EmfRecordType::from_raw(self.record_type)
   }
 
   pub fn into_owned(self) -> EmfRecord {
     EmfRecord::new(self.record_type, self.data.to_vec())
+  }
+
+  // Avoid materializing the full record enum for common fixed-size commands.
+  // These fixed layouts have no additional strict fields. Use the same
+  // typed decoders as parse_data so invalid lengths report identical errors.
+  pub(crate) fn check_fixed_record(self) -> Option<Result<()>> {
+    match self.record_kind()? {
+      EmfRecordType::SelectObject => Some(read_object::<EmrSelectObject>(self.data).map(drop)),
+      EmfRecordType::DeleteObject => Some(read_object::<EmrDeleteObject>(self.data).map(drop)),
+      EmfRecordType::MoveToEx => Some(read_object::<EmrMoveToEx>(self.data).map(drop)),
+      EmfRecordType::LineTo => Some(read_object::<EmrLineTo>(self.data).map(drop)),
+      _ => None,
+    }
   }
 
   pub fn parse_data(self) -> Result<EmfRecordData<'a>> {
@@ -765,7 +799,6 @@ impl SdkSize for EmfRecordRef<'_> {
 #[derive(Clone, Debug)]
 pub struct EmfRecords<'a> {
   bytes: &'a [u8],
-  offset: usize,
   remaining: usize,
 }
 
@@ -773,26 +806,15 @@ impl<'a> Iterator for EmfRecords<'a> {
   type Item = EmfRecordRef<'a>;
 
   fn next(&mut self) -> Option<Self::Item> {
-    if self.remaining == 0 {
-      return None;
-    }
-    let record_type = u32::from_le_bytes(
-      self.bytes[self.offset..self.offset + 4]
-        .try_into()
-        .expect("validated EMF record header"),
-    );
-    let size = u32::from_le_bytes(
-      self.bytes[self.offset + 4..self.offset + 8]
-        .try_into()
-        .expect("validated EMF record header"),
-    ) as usize;
-    let data_start = self.offset + 8;
-    let end = self.offset + size;
-    self.offset = end;
+    let (header, _) = self.bytes.split_first_chunk::<8>()?;
+    let (kind, size) = header.split_at(4);
+    let size = u32::from_le_bytes(size.try_into().unwrap()) as usize;
+    let (record, rest) = self.bytes.split_at(size);
+    self.bytes = rest;
     self.remaining -= 1;
     Some(EmfRecordRef {
-      record_type,
-      data: &self.bytes[data_start..end],
+      record_type: u32::from_le_bytes(kind.try_into().unwrap()),
+      data: &record[8..],
     })
   }
 
@@ -833,7 +855,6 @@ impl<'a> EmfMetafileRef<'a> {
   pub fn records(&self) -> EmfRecords<'a> {
     EmfRecords {
       bytes: self.records_bytes,
-      offset: 0,
       remaining: self.record_count,
     }
   }
@@ -867,47 +888,26 @@ fn scan_emf_records<'a>(
 ) -> Result<(usize, usize)> {
   let mut offset = 0usize;
   let mut record_count = 0usize;
-  let mut first_record_type = None;
+  let mut remaining = bytes;
   loop {
-    let header = bytes
-      .get(offset..offset.saturating_add(8))
-      .ok_or_else(|| Error::invalid(offset as u64, "EMF record header is truncated"))?;
-    let record_type = u32::from_le_bytes(header[..4].try_into().expect("slice length checked"));
-    let size = u32::from_le_bytes(header[4..].try_into().expect("slice length checked")) as usize;
-    if size < 8 {
-      return Err(Error::invalid(
-        offset as u64,
-        "EMF record size is smaller than its header",
-      ));
-    }
-    if !size.is_multiple_of(4) {
+    let record = EmfRecordRef::from_prefix(remaining, offset)?;
+    if !record.data.len().is_multiple_of(4) {
       return Err(Error::invalid(
         offset as u64,
         "EMF record size is not 32-bit aligned",
       ));
     }
-    let end = offset
-      .checked_add(size)
-      .ok_or_else(|| Error::invalid(offset as u64, "EMF record size overflows"))?;
-    if end > bytes.len() {
-      return Err(Error::invalid(
-        offset as u64,
-        "EMF record extends past end of file",
-      ));
+    if offset == 0 && record.record_type != EMR_HEADER {
+      return Err(Error::invalid(0, "EMF metafile must start with EMR_HEADER"));
     }
-    visit(EmfRecordRef {
-      record_type,
-      data: &bytes[offset + 8..end],
-    });
-    first_record_type.get_or_insert(record_type);
+    visit(record);
     record_count += 1;
-    offset = end;
-    if record_type == EMR_EOF {
+    let size = record.data.len() + 8;
+    offset += size;
+    if record.record_type == EMR_EOF {
       break;
     }
-  }
-  if first_record_type != Some(EMR_HEADER) {
-    return Err(Error::invalid(0, "EMF metafile must start with EMR_HEADER"));
+    remaining = &remaining[size..];
   }
   Ok((offset, record_count))
 }
@@ -927,9 +927,15 @@ impl EmfMetafile {
     let capacity = (self.computed_bytes()? as usize)
       .checked_add(self.trailing_data.len())
       .ok_or_else(|| Error::invalid(0, "EMF serialized size overflows usize"))?;
-    let mut writer = Writer::new(Vec::with_capacity(capacity));
-    self.write_to_writer(&mut writer)?;
-    Ok(writer.into_inner())
+    // computed_bytes already checked the alignment and size of each record.
+    let mut bytes = Vec::with_capacity(capacity);
+    for record in &self.records {
+      bytes.extend_from_slice(&record.record_type.to_le_bytes());
+      bytes.extend_from_slice(&(record.sdk_size() as u32).to_le_bytes());
+      bytes.extend_from_slice(&record.data);
+    }
+    bytes.extend_from_slice(&self.trailing_data);
+    Ok(bytes)
   }
 
   pub fn write_to<W: std::io::Write>(&self, writer: W) -> Result<()> {
@@ -976,8 +982,11 @@ impl EmfMetafile {
     let mut header = self.parsed_header()?;
     header.bytes = self.computed_bytes()?;
     header.records = self.computed_record_count()?;
-    let index = max_emf_created_object_index(&self.records)?
-      .max(max_emf_referenced_object_index(&self.records)?);
+    let mut handles = HandleUsage::default();
+    for record in &self.records {
+      handles.observe(record, record.record_kind())?;
+    }
+    let index = handles.created.max(handles.referenced);
     let slots = u16::try_from(index)
       .ok()
       .and_then(|i| i.checked_add(1))
@@ -997,10 +1006,6 @@ impl EmfMetafile {
 
   pub fn validate_header_metrics(&self) -> Result<()> {
     let header = self.parsed_header()?;
-    let bytes = self.computed_bytes()?;
-    if header.bytes != bytes {
-      return Err(Error::invalid(0, "EMR_HEADER Bytes does not match records"));
-    }
     let records = self.computed_record_count()?;
     if header.records != records {
       return Err(Error::invalid(
@@ -1008,10 +1013,11 @@ impl EmfMetafile {
         "EMR_HEADER Records does not match record count",
       ));
     }
-    validate_emf_header_handles(header.handles, &self.records)?;
-    validate_emf_comment_groups(&self.records)?;
-    validate_emf_path_brackets(&self.records)?;
-    Ok(())
+    let mut state = EmfStructure::default();
+    for record in &self.records {
+      state.observe(record)?;
+    }
+    state.finish(&header)
   }
 }
 
@@ -1127,39 +1133,6 @@ fn emf_record_size(record: &EmfRecord) -> Result<u32> {
   Ok(size as u32)
 }
 
-fn validate_emf_header_handles(handles: u16, records: &[EmfRecord]) -> Result<()> {
-  let max_created_object_index = max_emf_created_object_index(records)?;
-  if max_created_object_index > u32::from(handles) {
-    return Err(Error::invalid(
-      0,
-      "EMR_HEADER Handles is smaller than created object indexes",
-    ));
-  }
-  let max_referenced_object_index = max_emf_referenced_object_index(records)?;
-  if max_referenced_object_index > u32::from(handles) {
-    return Err(Error::invalid(
-      0,
-      "EMR_HEADER Handles is smaller than referenced object indexes",
-    ));
-  }
-  Ok(())
-}
-
-fn max_emf_created_object_index(records: &[EmfRecord]) -> Result<u32> {
-  let mut max_index = 0u32;
-  for record in records {
-    if is_emf_object_creation_record(record.record_kind()) {
-      let bytes = record
-        .data
-        .get(0..4)
-        .ok_or_else(|| Error::invalid(0, "EMF object creation record is missing object index"))?;
-      let index = u32::from_le_bytes(bytes.try_into().expect("slice length checked"));
-      max_index = max_index.max(index);
-    }
-  }
-  Ok(max_index)
-}
-
 fn is_emf_object_creation_record(record_type: Option<EmfRecordType>) -> bool {
   matches!(
     record_type,
@@ -1177,119 +1150,142 @@ fn is_emf_object_creation_record(record_type: Option<EmfRecordType>) -> bool {
   )
 }
 
-fn max_emf_referenced_object_index(records: &[EmfRecord]) -> Result<u32> {
-  let mut max_index = 0u32;
-  for record in records {
-    let Some(offset) = emf_object_reference_offset(record.record_kind()) else {
-      continue;
-    };
-    let index = read_emf_record_u32_at(record, offset, "EMF object reference index")?;
-    if index == 0 || EmrStockObject::from_raw(index).is_some() {
-      continue;
-    }
-    max_index = max_index.max(index);
-  }
-  Ok(max_index)
+#[derive(Default)]
+struct HandleUsage {
+  created: u32,
+  referenced: u32,
 }
 
-fn emf_object_reference_offset(record_type: Option<EmfRecordType>) -> Option<usize> {
-  match record_type? {
-    EmfRecordType::SelectObject
-    | EmfRecordType::SelectPalette
-    | EmfRecordType::ResizePalette
-    | EmfRecordType::DeleteObject
-    | EmfRecordType::SetPaletteEntries
-    | EmfRecordType::ColorCorrectPalette
-    | EmfRecordType::SetColorSpace
-    | EmfRecordType::DeleteColorSpace => Some(0),
-    _ => None,
-  }
-}
-
-fn read_emf_record_u32_at(record: &EmfRecord, offset: usize, name: &str) -> Result<u32> {
-  let end = offset
-    .checked_add(4)
-    .ok_or_else(|| Error::invalid(0, format!("{name} offset overflows")))?;
-  let bytes = record
-    .data
-    .get(offset..end)
-    .ok_or_else(|| Error::invalid(0, format!("{name} is missing")))?;
-  Ok(u32::from_le_bytes(
-    bytes.try_into().expect("slice length checked"),
-  ))
-}
-
-fn validate_emf_comment_groups(records: &[EmfRecord]) -> Result<()> {
-  let mut depth = 0usize;
-  for record in records {
-    // Only public comments can bracket a group. Do not parse a nested
-    // EMF+ stream a second time or report a payload error as a group error.
-    if record.record_type != EMR_COMMENT
-      || record.data.get(4..8) != Some(EMR_COMMENT_PUBLIC.to_le_bytes().as_slice())
+impl HandleUsage {
+  fn observe(&mut self, record: &EmfRecord, kind: Option<EmfRecordType>) -> Result<()> {
+    let created = is_emf_object_creation_record(kind);
+    if !created
+      && !matches!(
+        kind,
+        Some(
+          EmfRecordType::SelectObject
+            | EmfRecordType::SelectPalette
+            | EmfRecordType::ResizePalette
+            | EmfRecordType::DeleteObject
+            | EmfRecordType::SetPaletteEntries
+            | EmfRecordType::ColorCorrectPalette
+            | EmfRecordType::SetColorSpace
+            | EmfRecordType::DeleteColorSpace
+        )
+      )
     {
-      continue;
+      return Ok(());
     }
-    match record.parse_data()? {
-      EmfRecordData::Comment(EmrComment::Public {
-        comment: EmrPublicComment::BeginGroup(_),
-        ..
-      }) => {
-        depth = depth
-          .checked_add(1)
-          .ok_or_else(|| Error::invalid(0, "EMR_COMMENT_BEGINGROUP nesting overflows"))?;
-      }
-      EmfRecordData::Comment(EmrComment::Public {
-        comment: EmrPublicComment::EndGroup,
-        ..
-      }) => {
-        depth = depth
-          .checked_sub(1)
-          .ok_or_else(|| Error::invalid(0, "EMR_COMMENT_ENDGROUP without matching BEGINGROUP"))?;
-      }
-      _ => {}
+    let index = record
+      .data
+      .first_chunk::<4>()
+      .ok_or_else(|| Error::invalid(0, "EMF object index is missing"))?;
+    let index = u32::from_le_bytes(*index);
+    if created {
+      self.created = self.created.max(index);
+    } else if EmrStockObject::from_raw(index).is_none() {
+      self.referenced = self.referenced.max(index);
     }
-  }
-  if depth == 0 {
     Ok(())
-  } else {
-    Err(Error::invalid(
-      0,
-      "EMR_COMMENT_BEGINGROUP without matching ENDGROUP",
-    ))
   }
 }
 
-fn validate_emf_path_brackets(records: &[EmfRecord]) -> Result<()> {
-  let mut open = false;
-  for record in records {
-    match record.record_kind() {
+#[derive(Default)]
+struct EmfStructure {
+  bytes: u32,
+  handles: HandleUsage,
+  groups: usize,
+  path_open: bool,
+  eof: bool,
+}
+
+impl EmfStructure {
+  fn observe(&mut self, record: &EmfRecord) -> Result<()> {
+    if self.eof {
+      return Err(Error::invalid(0, "record after EMR_EOF"));
+    }
+    let kind = record.record_kind();
+    self.bytes = self
+      .bytes
+      .checked_add(emf_record_size(record)?)
+      .ok_or_else(|| Error::invalid(0, "EMF Bytes exceeds u32::MAX"))?;
+    self.handles.observe(record, kind)?;
+    match kind {
+      Some(EmfRecordType::Eof) => self.eof = true,
       Some(EmfRecordType::BeginPath) => {
-        if open {
+        if self.path_open {
           return Err(Error::invalid(
             0,
             "EMR_BEGINPATH encountered while path bracket construction is open",
           ));
         }
-        open = true;
+        self.path_open = true;
       }
       Some(EmfRecordType::EndPath | EmfRecordType::AbortPath) => {
-        if !open {
+        if !self.path_open {
           return Err(Error::invalid(
             0,
             "EMR_ENDPATH or EMR_ABORTPATH encountered without EMR_BEGINPATH",
           ));
         }
-        open = false;
+        self.path_open = false;
+      }
+      // Only public comments bracket groups. Never reparse an EMF+ stream.
+      Some(EmfRecordType::Comment)
+        if record.data.get(4..8) == Some(EMR_COMMENT_PUBLIC.to_le_bytes().as_slice()) =>
+      {
+        match EmrComment::read_data(&record.data)? {
+          EmrComment::Public {
+            comment: EmrPublicComment::BeginGroup(_),
+            ..
+          } => self.groups += 1,
+          EmrComment::Public {
+            comment: EmrPublicComment::EndGroup,
+            ..
+          } => {
+            self.groups = self.groups.checked_sub(1).ok_or_else(|| {
+              Error::invalid(0, "EMR_COMMENT_ENDGROUP without matching BEGINGROUP")
+            })?;
+          }
+          _ => {}
+        }
       }
       _ => {}
     }
+    Ok(())
   }
-  if open {
-    Err(Error::invalid(
-      0,
-      "EMR_BEGINPATH is not closed by EMR_ENDPATH or EMR_ABORTPATH",
-    ))
-  } else {
+
+  fn finish(self, header: &EmfHeader) -> Result<()> {
+    if !self.eof {
+      return Err(Error::invalid(0, "missing EMR_EOF"));
+    }
+    if self.bytes != header.bytes {
+      return Err(Error::invalid(0, "EMR_HEADER Bytes does not match records"));
+    }
+    if self.handles.created > u32::from(header.handles) {
+      return Err(Error::invalid(
+        0,
+        "EMR_HEADER Handles is smaller than created object indexes",
+      ));
+    }
+    if self.handles.referenced > u32::from(header.handles) {
+      return Err(Error::invalid(
+        0,
+        "EMR_HEADER Handles is smaller than referenced object indexes",
+      ));
+    }
+    if self.groups != 0 {
+      return Err(Error::invalid(
+        0,
+        "EMR_COMMENT_BEGINGROUP without matching ENDGROUP",
+      ));
+    }
+    if self.path_open {
+      return Err(Error::invalid(
+        0,
+        "EMR_BEGINPATH is not closed by EMR_ENDPATH or EMR_ABORTPATH",
+      ));
+    }
     Ok(())
   }
 }
@@ -1452,46 +1448,18 @@ impl<'a> EmfRecordData<'a> {
       Some(EmfRecordType::SetViewportOrgEx) => Self::SetViewportOrgEx(read_object(data)?),
       Some(EmfRecordType::SetBrushOrgEx) => Self::SetBrushOrgEx(read_object(data)?),
       Some(EmfRecordType::SetPixelV) => Self::SetPixelV(read_object(data)?),
-      Some(EmfRecordType::SetMapperFlags) => {
-        let value = read_object(data)?;
-        validate_emr_set_mapper_flags(&value)?;
-        Self::SetMapperFlags(value)
-      }
-      Some(EmfRecordType::SetMapMode) => {
-        let value = read_object(data)?;
-        validate_emr_set_map_mode(&value)?;
-        Self::SetMapMode(value)
-      }
-      Some(EmfRecordType::SetBkMode) => {
-        let value = read_object(data)?;
-        validate_emr_set_bk_mode(&value)?;
-        Self::SetBkMode(value)
-      }
-      Some(EmfRecordType::SetPolyfillMode) => {
-        let value = read_object(data)?;
-        validate_emr_set_poly_fill_mode(&value)?;
-        Self::SetPolyFillMode(value)
-      }
-      Some(EmfRecordType::SetRop2) => {
-        let value = read_object(data)?;
-        validate_emr_set_rop2(&value)?;
-        Self::SetRop2(value)
-      }
+      Some(EmfRecordType::SetMapperFlags) => Self::SetMapperFlags(read_object(data)?),
+      Some(EmfRecordType::SetMapMode) => Self::SetMapMode(read_object(data)?),
+      Some(EmfRecordType::SetBkMode) => Self::SetBkMode(read_object(data)?),
+      Some(EmfRecordType::SetPolyfillMode) => Self::SetPolyFillMode(read_object(data)?),
+      Some(EmfRecordType::SetRop2) => Self::SetRop2(read_object(data)?),
       Some(EmfRecordType::SetStretchBltMode) => {
         let value = read_object(data)?;
         validate_emr_set_stretch_blt_mode(&value)?;
         Self::SetStretchBltMode(value)
       }
-      Some(EmfRecordType::SetTextAlign) => {
-        let value = read_object(data)?;
-        validate_emr_set_text_align(&value)?;
-        Self::SetTextAlign(value)
-      }
-      Some(EmfRecordType::SetColorAdjustment) => {
-        let value = read_object(data)?;
-        validate_emr_set_color_adjustment(&value)?;
-        Self::SetColorAdjustment(value)
-      }
+      Some(EmfRecordType::SetTextAlign) => Self::SetTextAlign(read_object(data)?),
+      Some(EmfRecordType::SetColorAdjustment) => Self::SetColorAdjustment(read_object(data)?),
       Some(EmfRecordType::SetTextColor) => Self::SetTextColor(read_object(data)?),
       Some(EmfRecordType::SetBkColor) => Self::SetBkColor(read_object(data)?),
       Some(EmfRecordType::OffsetClipRgn) => Self::OffsetClipRgn(read_object(data)?),
@@ -1501,63 +1469,19 @@ impl<'a> EmfRecordData<'a> {
       }
       Some(EmfRecordType::ExcludeClipRect) => Self::ExcludeClipRect(read_object(data)?),
       Some(EmfRecordType::IntersectClipRect) => Self::IntersectClipRect(read_object(data)?),
-      Some(EmfRecordType::ScaleViewportExtEx) => {
-        let value: EmrScaleViewportExtEx = read_object(data)?;
-        validate_emr_scale_ext(
-          value.x_num,
-          value.x_denom,
-          value.y_num,
-          value.y_denom,
-          "EMR_SCALEVIEWPORTEXTEX",
-        )?;
-        Self::ScaleViewportExtEx(value)
-      }
-      Some(EmfRecordType::ScaleWindowExtEx) => {
-        let value: EmrScaleWindowExtEx = read_object(data)?;
-        validate_emr_scale_ext(
-          value.x_num,
-          value.x_denom,
-          value.y_num,
-          value.y_denom,
-          "EMR_SCALEWINDOWEXTEX",
-        )?;
-        Self::ScaleWindowExtEx(value)
-      }
+      Some(EmfRecordType::ScaleViewportExtEx) => Self::ScaleViewportExtEx(read_object(data)?),
+      Some(EmfRecordType::ScaleWindowExtEx) => Self::ScaleWindowExtEx(read_object(data)?),
       Some(EmfRecordType::SaveDc) => {
         ensure_no_data(data, "EMR_SAVEDC")?;
         Self::SaveDc
       }
-      Some(EmfRecordType::RestoreDc) => {
-        let value = read_object(data)?;
-        validate_emr_restore_dc(&value)?;
-        Self::RestoreDc(value)
-      }
+      Some(EmfRecordType::RestoreDc) => Self::RestoreDc(read_object(data)?),
       Some(EmfRecordType::SetWorldTransform) => Self::SetWorldTransform(read_object(data)?),
-      Some(EmfRecordType::ModifyWorldTransform) => {
-        let value = read_object(data)?;
-        validate_emr_modify_world_transform(&value)?;
-        Self::ModifyWorldTransform(value)
-      }
-      Some(EmfRecordType::SelectObject) => {
-        let value = read_object(data)?;
-        validate_emr_select_object(&value)?;
-        Self::SelectObject(value)
-      }
-      Some(EmfRecordType::SelectPalette) => {
-        let value = read_object(data)?;
-        validate_emr_select_palette(&value)?;
-        Self::SelectPalette(value)
-      }
-      Some(EmfRecordType::ResizePalette) => {
-        let value = read_object(data)?;
-        validate_emr_resize_palette(&value)?;
-        Self::ResizePalette(value)
-      }
-      Some(EmfRecordType::DeleteObject) => {
-        let value = read_object(data)?;
-        validate_emr_delete_object(&value)?;
-        Self::DeleteObject(value)
-      }
+      Some(EmfRecordType::ModifyWorldTransform) => Self::ModifyWorldTransform(read_object(data)?),
+      Some(EmfRecordType::SelectObject) => Self::SelectObject(read_object(data)?),
+      Some(EmfRecordType::SelectPalette) => Self::SelectPalette(read_object(data)?),
+      Some(EmfRecordType::ResizePalette) => Self::ResizePalette(read_object(data)?),
+      Some(EmfRecordType::DeleteObject) => Self::DeleteObject(read_object(data)?),
       Some(EmfRecordType::MoveToEx) => Self::MoveToEx(read_object(data)?),
       Some(EmfRecordType::LineTo) => Self::LineTo(read_object(data)?),
       Some(EmfRecordType::AngleArc) => Self::AngleArc(read_object(data)?),
@@ -1566,16 +1490,8 @@ impl<'a> EmfRecordData<'a> {
       Some(EmfRecordType::ArcTo) => Self::ArcTo(read_object(data)?),
       Some(EmfRecordType::Chord) => Self::Chord(read_object(data)?),
       Some(EmfRecordType::Pie) => Self::Pie(read_object(data)?),
-      Some(EmfRecordType::ExtFloodFill) => {
-        let value = read_object(data)?;
-        validate_emr_ext_flood_fill(&value)?;
-        Self::ExtFloodFill(value)
-      }
-      Some(EmfRecordType::SetArcDirection) => {
-        let value = read_object(data)?;
-        validate_emr_set_arc_direction(&value)?;
-        Self::SetArcDirection(value)
-      }
+      Some(EmfRecordType::ExtFloodFill) => Self::ExtFloodFill(read_object(data)?),
+      Some(EmfRecordType::SetArcDirection) => Self::SetArcDirection(read_object(data)?),
       Some(EmfRecordType::SetMiterLimit) => Self::SetMiterLimit(read_object(data)?),
       Some(EmfRecordType::BeginPath) => {
         ensure_no_data(data, "EMR_BEGINPATH")?;
@@ -1600,11 +1516,7 @@ impl<'a> EmfRecordData<'a> {
         ensure_no_data(data, "EMR_WIDENPATH")?;
         Self::WidenPath
       }
-      Some(EmfRecordType::SelectClipPath) => {
-        let value = read_object(data)?;
-        validate_emr_select_clip_path(&value)?;
-        Self::SelectClipPath(value)
-      }
+      Some(EmfRecordType::SelectClipPath) => Self::SelectClipPath(read_object(data)?),
       Some(EmfRecordType::AbortPath) => {
         ensure_no_data(data, "EMR_ABORTPATH")?;
         Self::AbortPath
@@ -1620,16 +1532,8 @@ impl<'a> EmfRecordData<'a> {
       Some(EmfRecordType::ExtSelectClipRgn) => {
         Self::ExtSelectClipRgn(EmrExtSelectClipRgn::read_data(data)?)
       }
-      Some(EmfRecordType::CreatePen) => {
-        let value = read_object(data)?;
-        validate_emr_create_pen(&value)?;
-        Self::CreatePen(value)
-      }
-      Some(EmfRecordType::CreateBrushIndirect) => {
-        let value = read_object(data)?;
-        validate_emr_create_brush_indirect(&value)?;
-        Self::CreateBrushIndirect(value)
-      }
+      Some(EmfRecordType::CreatePen) => Self::CreatePen(read_object(data)?),
+      Some(EmfRecordType::CreateBrushIndirect) => Self::CreateBrushIndirect(read_object(data)?),
       Some(EmfRecordType::CreatePalette) => Self::CreatePalette(EmrCreatePalette::read_data(data)?),
       Some(EmfRecordType::SetPaletteEntries) => {
         Self::SetPaletteEntries(EmrSetPaletteEntries::read_data(data)?)
@@ -1717,19 +1621,11 @@ impl<'a> EmfRecordData<'a> {
       Some(EmfRecordType::GlsBoundedRecord) => {
         Self::GlsBoundedRecord(EmrGlsBoundedRecord::read_data(data)?)
       }
-      Some(EmfRecordType::PixelFormat) => {
-        let value = read_object(data)?;
-        validate_emr_pixel_format(&value)?;
-        Self::PixelFormat(value)
-      }
+      Some(EmfRecordType::PixelFormat) => Self::PixelFormat(read_object(data)?),
       Some(EmfRecordType::DrawEscape) => Self::DrawEscape(EmrEscape::read_data(data)?),
       Some(EmfRecordType::ExtEscape) => Self::ExtEscape(EmrEscape::read_data(data)?),
       Some(EmfRecordType::NamedEscape) => Self::NamedEscape(EmrNamedEscape::read_data(data)?),
-      Some(EmfRecordType::ColorCorrectPalette) => {
-        let value = read_object(data)?;
-        validate_emr_color_correct_palette(&value)?;
-        Self::ColorCorrectPalette(value)
-      }
+      Some(EmfRecordType::ColorCorrectPalette) => Self::ColorCorrectPalette(read_object(data)?),
       Some(EmfRecordType::ForceUfiMapping) => Self::ForceUfiMapping(read_object(data)?),
       Some(EmfRecordType::SetIcmProfileA) => Self::SetIcmProfileA(EmrColorProfile::read_data(
         data,
@@ -1747,29 +1643,13 @@ impl<'a> EmfRecordData<'a> {
         validate_emr_color_match_to_target_w(&value)?;
         Self::ColorMatchToTargetW(value)
       }
-      Some(EmfRecordType::SetIcmMode) => {
-        let value = read_object(data)?;
-        validate_emr_set_icm_mode(&value)?;
-        Self::SetIcmMode(value)
-      }
-      Some(EmfRecordType::SetColorSpace) => {
-        let value = read_object(data)?;
-        validate_emr_set_color_space(&value)?;
-        Self::SetColorSpace(value)
-      }
-      Some(EmfRecordType::DeleteColorSpace) => {
-        let value = read_object(data)?;
-        validate_emr_delete_color_space(&value)?;
-        Self::DeleteColorSpace(value)
-      }
-      Some(EmfRecordType::SetLayout) => {
-        let value = read_object(data)?;
-        validate_emr_set_layout(&value)?;
-        Self::SetLayout(value)
-      }
+      Some(EmfRecordType::SetIcmMode) => Self::SetIcmMode(read_object(data)?),
+      Some(EmfRecordType::SetColorSpace) => Self::SetColorSpace(read_object(data)?),
+      Some(EmfRecordType::DeleteColorSpace) => Self::DeleteColorSpace(read_object(data)?),
+      Some(EmfRecordType::SetLayout) => Self::SetLayout(read_object(data)?),
       Some(EmfRecordType::SetTextJustification) => Self::SetTextJustification(read_object(data)?),
       Some(EmfRecordType::Comment) => Self::Comment(EmrComment::read_data(data)?),
-      _ => Self::Unknown(record),
+      None => Self::Unknown(record),
     })
   }
 
@@ -1828,90 +1708,35 @@ impl<'a> EmfRecordData<'a> {
       Self::SetViewportOrgEx(value) => object_record(EmfRecordType::SetViewportOrgEx, value),
       Self::SetBrushOrgEx(value) => object_record(EmfRecordType::SetBrushOrgEx, value),
       Self::SetPixelV(value) => object_record(EmfRecordType::SetPixelV, value),
-      Self::SetMapperFlags(value) => {
-        validate_emr_set_mapper_flags(value)?;
-        object_record(EmfRecordType::SetMapperFlags, value)
-      }
-      Self::SetMapMode(value) => {
-        validate_emr_set_map_mode(value)?;
-        object_record(EmfRecordType::SetMapMode, value)
-      }
-      Self::SetBkMode(value) => {
-        validate_emr_set_bk_mode(value)?;
-        object_record(EmfRecordType::SetBkMode, value)
-      }
-      Self::SetPolyFillMode(value) => {
-        validate_emr_set_poly_fill_mode(value)?;
-        object_record(EmfRecordType::SetPolyfillMode, value)
-      }
-      Self::SetRop2(value) => {
-        validate_emr_set_rop2(value)?;
-        object_record(EmfRecordType::SetRop2, value)
-      }
+      Self::SetMapperFlags(value) => object_record(EmfRecordType::SetMapperFlags, value),
+      Self::SetMapMode(value) => object_record(EmfRecordType::SetMapMode, value),
+      Self::SetBkMode(value) => object_record(EmfRecordType::SetBkMode, value),
+      Self::SetPolyFillMode(value) => object_record(EmfRecordType::SetPolyfillMode, value),
+      Self::SetRop2(value) => object_record(EmfRecordType::SetRop2, value),
       Self::SetStretchBltMode(value) => {
         validate_emr_set_stretch_blt_mode(value)?;
         object_record(EmfRecordType::SetStretchBltMode, value)
       }
-      Self::SetTextAlign(value) => {
-        validate_emr_set_text_align(value)?;
-        object_record(EmfRecordType::SetTextAlign, value)
-      }
-      Self::SetColorAdjustment(value) => {
-        validate_emr_set_color_adjustment(value)?;
-        object_record(EmfRecordType::SetColorAdjustment, value)
-      }
+      Self::SetTextAlign(value) => object_record(EmfRecordType::SetTextAlign, value),
+      Self::SetColorAdjustment(value) => object_record(EmfRecordType::SetColorAdjustment, value),
       Self::SetTextColor(value) => object_record(EmfRecordType::SetTextColor, value),
       Self::SetBkColor(value) => object_record(EmfRecordType::SetBkColor, value),
       Self::OffsetClipRgn(value) => object_record(EmfRecordType::OffsetClipRgn, value),
       Self::SetMetaRgn => Ok(no_data_record(EmfRecordType::SetMetaRgn)),
       Self::ExcludeClipRect(value) => object_record(EmfRecordType::ExcludeClipRect, value),
       Self::IntersectClipRect(value) => object_record(EmfRecordType::IntersectClipRect, value),
-      Self::ScaleViewportExtEx(value) => {
-        validate_emr_scale_ext(
-          value.x_num,
-          value.x_denom,
-          value.y_num,
-          value.y_denom,
-          "EMR_SCALEVIEWPORTEXTEX",
-        )?;
-        object_record(EmfRecordType::ScaleViewportExtEx, value)
-      }
-      Self::ScaleWindowExtEx(value) => {
-        validate_emr_scale_ext(
-          value.x_num,
-          value.x_denom,
-          value.y_num,
-          value.y_denom,
-          "EMR_SCALEWINDOWEXTEX",
-        )?;
-        object_record(EmfRecordType::ScaleWindowExtEx, value)
-      }
+      Self::ScaleViewportExtEx(value) => object_record(EmfRecordType::ScaleViewportExtEx, value),
+      Self::ScaleWindowExtEx(value) => object_record(EmfRecordType::ScaleWindowExtEx, value),
       Self::SaveDc => Ok(no_data_record(EmfRecordType::SaveDc)),
-      Self::RestoreDc(value) => {
-        validate_emr_restore_dc(value)?;
-        object_record(EmfRecordType::RestoreDc, value)
-      }
+      Self::RestoreDc(value) => object_record(EmfRecordType::RestoreDc, value),
       Self::SetWorldTransform(value) => object_record(EmfRecordType::SetWorldTransform, value),
       Self::ModifyWorldTransform(value) => {
-        validate_emr_modify_world_transform(value)?;
         object_record(EmfRecordType::ModifyWorldTransform, value)
       }
-      Self::SelectObject(value) => {
-        validate_emr_select_object(value)?;
-        object_record(EmfRecordType::SelectObject, value)
-      }
-      Self::SelectPalette(value) => {
-        validate_emr_select_palette(value)?;
-        object_record(EmfRecordType::SelectPalette, value)
-      }
-      Self::ResizePalette(value) => {
-        validate_emr_resize_palette(value)?;
-        object_record(EmfRecordType::ResizePalette, value)
-      }
-      Self::DeleteObject(value) => {
-        validate_emr_delete_object(value)?;
-        object_record(EmfRecordType::DeleteObject, value)
-      }
+      Self::SelectObject(value) => object_record(EmfRecordType::SelectObject, value),
+      Self::SelectPalette(value) => object_record(EmfRecordType::SelectPalette, value),
+      Self::ResizePalette(value) => object_record(EmfRecordType::ResizePalette, value),
+      Self::DeleteObject(value) => object_record(EmfRecordType::DeleteObject, value),
       Self::MoveToEx(value) => object_record(EmfRecordType::MoveToEx, value),
       Self::LineTo(value) => object_record(EmfRecordType::LineTo, value),
       Self::AngleArc(value) => object_record(EmfRecordType::AngleArc, value),
@@ -1920,14 +1745,8 @@ impl<'a> EmfRecordData<'a> {
       Self::ArcTo(value) => object_record(EmfRecordType::ArcTo, value),
       Self::Chord(value) => object_record(EmfRecordType::Chord, value),
       Self::Pie(value) => object_record(EmfRecordType::Pie, value),
-      Self::ExtFloodFill(value) => {
-        validate_emr_ext_flood_fill(value)?;
-        object_record(EmfRecordType::ExtFloodFill, value)
-      }
-      Self::SetArcDirection(value) => {
-        validate_emr_set_arc_direction(value)?;
-        object_record(EmfRecordType::SetArcDirection, value)
-      }
+      Self::ExtFloodFill(value) => object_record(EmfRecordType::ExtFloodFill, value),
+      Self::SetArcDirection(value) => object_record(EmfRecordType::SetArcDirection, value),
       Self::SetMiterLimit(value) => object_record(EmfRecordType::SetMiterLimit, value),
       Self::BeginPath => Ok(no_data_record(EmfRecordType::BeginPath)),
       Self::EndPath => Ok(no_data_record(EmfRecordType::EndPath)),
@@ -1937,10 +1756,7 @@ impl<'a> EmfRecordData<'a> {
       Self::StrokePath(value) => object_record(EmfRecordType::StrokePath, value),
       Self::FlattenPath => Ok(no_data_record(EmfRecordType::FlattenPath)),
       Self::WidenPath => Ok(no_data_record(EmfRecordType::WidenPath)),
-      Self::SelectClipPath(value) => {
-        validate_emr_select_clip_path(value)?;
-        object_record(EmfRecordType::SelectClipPath, value)
-      }
+      Self::SelectClipPath(value) => object_record(EmfRecordType::SelectClipPath, value),
       Self::AbortPath => Ok(no_data_record(EmfRecordType::AbortPath)),
       Self::FillRgn(value) => Ok(EmfRecord::new(
         EmfRecordType::FillRgn.raw(),
@@ -1962,14 +1778,8 @@ impl<'a> EmfRecordData<'a> {
         EmfRecordType::ExtSelectClipRgn.raw(),
         value.to_data()?,
       )),
-      Self::CreatePen(value) => {
-        validate_emr_create_pen(value)?;
-        object_record(EmfRecordType::CreatePen, value)
-      }
-      Self::CreateBrushIndirect(value) => {
-        validate_emr_create_brush_indirect(value)?;
-        object_record(EmfRecordType::CreateBrushIndirect, value)
-      }
+      Self::CreatePen(value) => object_record(EmfRecordType::CreatePen, value),
+      Self::CreateBrushIndirect(value) => object_record(EmfRecordType::CreateBrushIndirect, value),
       Self::CreatePalette(value) => Ok(EmfRecord::new(
         EmfRecordType::CreatePalette.raw(),
         value.to_data()?,
@@ -2132,10 +1942,7 @@ impl<'a> EmfRecordData<'a> {
         EmfRecordType::GlsBoundedRecord.raw(),
         value.to_data()?,
       )),
-      Self::PixelFormat(value) => {
-        validate_emr_pixel_format(value)?;
-        object_record(EmfRecordType::PixelFormat, value)
-      }
+      Self::PixelFormat(value) => object_record(EmfRecordType::PixelFormat, value),
       Self::DrawEscape(value) => Ok(EmfRecord::new(
         EmfRecordType::DrawEscape.raw(),
         value.to_data()?,
@@ -2148,10 +1955,7 @@ impl<'a> EmfRecordData<'a> {
         EmfRecordType::NamedEscape.raw(),
         value.to_data()?,
       )),
-      Self::ColorCorrectPalette(value) => {
-        validate_emr_color_correct_palette(value)?;
-        object_record(EmfRecordType::ColorCorrectPalette, value)
-      }
+      Self::ColorCorrectPalette(value) => object_record(EmfRecordType::ColorCorrectPalette, value),
       Self::ForceUfiMapping(value) => object_record(EmfRecordType::ForceUfiMapping, value),
       Self::SetIcmProfileA(value) => Ok(EmfRecord::new(
         EmfRecordType::SetIcmProfileA.raw(),
@@ -2171,22 +1975,10 @@ impl<'a> EmfRecordData<'a> {
           value.to_data()?
         }))
       }
-      Self::SetIcmMode(value) => {
-        validate_emr_set_icm_mode(value)?;
-        object_record(EmfRecordType::SetIcmMode, value)
-      }
-      Self::SetColorSpace(value) => {
-        validate_emr_set_color_space(value)?;
-        object_record(EmfRecordType::SetColorSpace, value)
-      }
-      Self::DeleteColorSpace(value) => {
-        validate_emr_delete_color_space(value)?;
-        object_record(EmfRecordType::DeleteColorSpace, value)
-      }
-      Self::SetLayout(value) => {
-        validate_emr_set_layout(value)?;
-        object_record(EmfRecordType::SetLayout, value)
-      }
+      Self::SetIcmMode(value) => object_record(EmfRecordType::SetIcmMode, value),
+      Self::SetColorSpace(value) => object_record(EmfRecordType::SetColorSpace, value),
+      Self::DeleteColorSpace(value) => object_record(EmfRecordType::DeleteColorSpace, value),
+      Self::SetLayout(value) => object_record(EmfRecordType::SetLayout, value),
       Self::SetTextJustification(value) => {
         object_record(EmfRecordType::SetTextJustification, value)
       }
@@ -2283,12 +2075,10 @@ impl EmrCreatePalette {
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
     validate_emr_create_palette(self)?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
-      8 + self.log_palette.entries.len() * 4,
-    )));
+    let mut writer = Writer::new(Vec::with_capacity(8 + self.log_palette.entries.len() * 4));
     writer.write_u32(self.palette_index)?;
     self.log_palette.write_to(&mut writer)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -2328,7 +2118,7 @@ impl EmrSetPaletteEntries {
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
     validate_emr_set_palette_entries(self)?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(12 + self.entries.len() * 4)));
+    let mut writer = Writer::new(Vec::with_capacity(12 + self.entries.len() * 4));
     writer.write_u32(self.palette_index)?;
     writer.write_u32(self.start)?;
     writer.write_u32(usize_to_u32(
@@ -2338,7 +2128,7 @@ impl EmrSetPaletteEntries {
     for entry in &self.entries {
       entry.write_to(&mut writer)?;
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -2406,9 +2196,9 @@ impl EmrEof {
   }
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       12 + self.palette_prefix.len() + self.palette_entries.len() * 4,
-    )));
+    ));
     writer.write_u32(usize_to_u32(
       self.palette_entries.len(),
       "EMR_EOF palette entry count",
@@ -2441,7 +2231,7 @@ impl EmrEof {
 
     writer.write_all(&self.palette_suffix)?;
     writer.write_u32(self.size_last)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -2928,15 +2718,15 @@ impl RegionData {
         "RegionData CountRects does not match rectangle count",
       ));
     }
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       RegionDataHeader::SIZE as usize
         + self.rectangles.len() * RegionDataHeader::RECT_SIZE as usize,
-    )));
+    ));
     self.header.write_to(&mut writer)?;
     for rectangle in &self.rectangles {
       rectangle.write_to(&mut writer)?;
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -2976,11 +2766,11 @@ impl EmrRgnDataRecord {
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
     validate_emr_rgn_data_record(self, "EMR_RGN_DATA_RECORD")?;
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut writer = Writer::new(Vec::new());
     self.bounds.write_to(&mut writer)?;
     writer.write_u32(usize_to_u32(self.region_data.len(), "region data size")?)?;
     writer.write_all(&self.region_data)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -3020,12 +2810,12 @@ impl EmrFillRgn {
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
     validate_emr_fill_rgn(self)?;
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut writer = Writer::new(Vec::new());
     self.bounds.write_to(&mut writer)?;
     writer.write_u32(usize_to_u32(self.region_data.len(), "region data size")?)?;
     writer.write_u32(self.brush_index)?;
     writer.write_all(&self.region_data)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -3071,14 +2861,14 @@ impl EmrFrameRgn {
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
     validate_emr_frame_rgn(self)?;
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut writer = Writer::new(Vec::new());
     self.bounds.write_to(&mut writer)?;
     writer.write_u32(usize_to_u32(self.region_data.len(), "region data size")?)?;
     writer.write_u32(self.brush_index)?;
     writer.write_i32(self.width)?;
     writer.write_i32(self.height)?;
     writer.write_all(&self.region_data)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -3125,11 +2915,11 @@ impl EmrExtSelectClipRgn {
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
     validate_emr_ext_select_clip_rgn(self)?;
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut writer = Writer::new(Vec::new());
     writer.write_u32(usize_to_u32(self.region_data.len(), "region data size")?)?;
     writer.write_u32(self.region_mode)?;
     writer.write_all(&self.region_data)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -3427,9 +3217,9 @@ impl EmrExtCreatePen {
 
   fn reconstructed_record_data(&self) -> Result<Vec<u8>> {
     let log_pen_ex = self.log_pen_ex();
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       self.bitmap_buffer_data_start() + self.bitmap_buffer.len(),
-    )));
+    ));
     writer.write_u32(self.object_index)?;
     writer.write_u32(self.bitmap_info_offset)?;
     writer.write_u32(self.bitmap_info_size)?;
@@ -3437,7 +3227,7 @@ impl EmrExtCreatePen {
     writer.write_u32(self.bitmap_bits_size)?;
     log_pen_ex.write_to(&mut writer)?;
     writer.write_all(&self.bitmap_buffer)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 
   pub fn bitmap(&self) -> Result<Option<EmrBitmapBuffer>> {
@@ -3546,9 +3336,9 @@ impl EmrExtCreatePen {
   pub fn to_data(&self) -> Result<Vec<u8>> {
     validate_emr_ext_create_pen(self)?;
     let log_pen_ex = self.log_pen_ex();
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       20 + log_pen_ex.sdk_size() + self.bitmap_buffer.len(),
-    )));
+    ));
     writer.write_u32(self.object_index)?;
     writer.write_u32(self.bitmap_info_offset)?;
     writer.write_u32(self.bitmap_info_size)?;
@@ -3556,7 +3346,7 @@ impl EmrExtCreatePen {
     writer.write_u32(self.bitmap_bits_size)?;
     log_pen_ex.write_to(&mut writer)?;
     writer.write_all(&self.bitmap_buffer)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -4123,12 +3913,10 @@ impl EmrExtCreateFontIndirectW {
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
     validate_emr_ext_create_font_indirect_w(self)?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
-      4 + self.font.sdk_size() as usize,
-    )));
+    let mut writer = Writer::new(Vec::with_capacity(4 + self.font.sdk_size() as usize));
     writer.write_u32(self.object_index)?;
     self.font.write_to(&mut writer)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 
   pub fn log_font(&self) -> Option<&LogFontW> {
@@ -4340,16 +4128,16 @@ impl EmrCreateColorSpace {
       .filename
       .raw_bytes()
       .map_or(260, |bytes| bytes.len().min(260));
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       4 + LogColorSpace::sdk_size(filename_bytes) + self.extension.len(),
-    )));
+    ));
     writer.write_u32(self.color_space_index)?;
     self
       .log_color_space
       .write_compatible(&mut writer, filename_bytes)?;
     writer.write_all(&self.extension)?;
     pad_writer_to_4(&mut writer)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -4402,9 +4190,9 @@ impl EmrCreateColorSpaceW {
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
     validate_emr_create_color_space_w(self)?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       12 + LogColorSpace::sdk_size(520) + self.data.len() + self.padding.len(),
-    )));
+    ));
     writer.write_u32(self.color_space_index)?;
     self.log_color_space.write_to(&mut writer, 520)?;
     writer.write_u32(self.flags)?;
@@ -4414,7 +4202,7 @@ impl EmrCreateColorSpaceW {
     )?)?;
     writer.write_all(&self.data)?;
     write_emf_record_alignment_padding(&mut writer, &self.padding, "EMR_CREATECOLORSPACEW")?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -4440,13 +4228,13 @@ impl EmrPolyPointsL {
   }
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(20 + self.points.len() * 8)));
+    let mut writer = Writer::new(Vec::with_capacity(20 + self.points.len() * 8));
     self.bounds.write_to(&mut writer)?;
     writer.write_u32(usize_to_u32(self.points.len(), "EMF point count")?)?;
     for point in &self.points {
       point.write_to(&mut writer)?;
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -4472,13 +4260,13 @@ impl EmrPolyPointsS {
   }
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(20 + self.points.len() * 4)));
+    let mut writer = Writer::new(Vec::with_capacity(20 + self.points.len() * 4));
     self.bounds.write_to(&mut writer)?;
     writer.write_u32(usize_to_u32(self.points.len(), "EMF point count")?)?;
     for point in &self.points {
       point.write_to(&mut writer)?;
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -4536,9 +4324,9 @@ impl EmrPolyDrawL {
       ));
     }
     validate_emr_poly_draw_point_types(&self.point_types, "EMR_POLYDRAW")?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       20 + self.points.len() * 9 + self.padding.len() + 3,
-    )));
+    ));
     self.bounds.write_to(&mut writer)?;
     writer.write_u32(usize_to_u32(self.points.len(), "EMR_POLYDRAW point count")?)?;
     for point in &self.points {
@@ -4546,7 +4334,7 @@ impl EmrPolyDrawL {
     }
     write_emr_point_type_values(&mut writer, &self.point_types)?;
     write_emf_record_alignment_padding(&mut writer, &self.padding, "EMR_POLYDRAW")?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -4604,9 +4392,9 @@ impl EmrPolyDrawS {
       ));
     }
     validate_emr_poly_draw_point_types(&self.point_types, "EMR_POLYDRAW16")?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       20 + self.points.len() * 5 + self.padding.len() + 3,
-    )));
+    ));
     self.bounds.write_to(&mut writer)?;
     writer.write_u32(usize_to_u32(
       self.points.len(),
@@ -4617,7 +4405,7 @@ impl EmrPolyDrawS {
     }
     write_emr_point_type_values(&mut writer, &self.point_types)?;
     write_emf_record_alignment_padding(&mut writer, &self.padding, "EMR_POLYDRAW16")?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -4706,9 +4494,9 @@ impl EmrPolyPolygonL {
 
   fn to_data_with_options(&self, require_polyline_counts: bool) -> Result<Vec<u8>> {
     validate_emr_poly_polygon_l(self, require_polyline_counts)?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       24 + self.counts.len() * 4 + self.points.len() * 8,
-    )));
+    ));
     self.bounds.write_to(&mut writer)?;
     writer.write_u32(usize_to_u32(self.counts.len(), "EMF polygon count")?)?;
     writer.write_u32(usize_to_u32(self.points.len(), "EMF total point count")?)?;
@@ -4718,7 +4506,7 @@ impl EmrPolyPolygonL {
     for point in &self.points {
       point.write_to(&mut writer)?;
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -4785,9 +4573,9 @@ impl EmrPolyPolygonS {
 
   fn to_data_with_options(&self, require_polyline_counts: bool) -> Result<Vec<u8>> {
     validate_emr_poly_polygon_s(self, require_polyline_counts)?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       24 + self.counts.len() * 4 + self.points.len() * 4,
-    )));
+    ));
     self.bounds.write_to(&mut writer)?;
     writer.write_u32(usize_to_u32(self.counts.len(), "EMF polygon count")?)?;
     writer.write_u32(usize_to_u32(self.points.len(), "EMF total point count")?)?;
@@ -4797,7 +4585,7 @@ impl EmrPolyPolygonS {
     for point in &self.points {
       point.write_to(&mut writer)?;
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -4956,7 +4744,7 @@ impl EmrGradientFill {
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
     validate_emr_gradient_fill(self)?;
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut writer = Writer::new(Vec::new());
     self.bounds.write_to(&mut writer)?;
     writer.write_u32(usize_to_u32(
       self.vertices.len(),
@@ -4969,7 +4757,7 @@ impl EmrGradientFill {
     }
     self.mesh.write_to(&mut writer)?;
     pad_writer_to_4(&mut writer)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -4998,14 +4786,14 @@ impl EmrEscape {
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
     validate_emr_escape(self)?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       8 + self.data.len() + self.padding.len() + 3,
-    )));
+    ));
     writer.write_u32(self.escape)?;
     writer.write_u32(usize_to_u32(self.data.len(), "EMR_ESCAPE data size")?)?;
     writer.write_all(&self.data)?;
     write_emf_record_alignment_padding(&mut writer, &self.padding, "EMR_ESCAPE")?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -5039,9 +4827,9 @@ impl EmrNamedEscape {
   pub fn to_data(&self) -> Result<Vec<u8>> {
     validate_emr_named_escape(self)?;
     let driver_name = self.driver_name.encoded_bytes()?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       12 + driver_name.len() + self.data.len() + self.padding.len() + 3,
-    )));
+    ));
     writer.write_u32(self.escape)?;
     writer.write_u32(usize_to_u32(
       driver_name.len(),
@@ -5051,7 +4839,7 @@ impl EmrNamedEscape {
     writer.write_all(&driver_name)?;
     writer.write_all(&self.data)?;
     write_emf_record_alignment_padding(&mut writer, &self.padding, "EMR_NAMEDESCAPE")?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -6578,13 +6366,13 @@ impl EmrOpenGlRecord {
   }
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       4 + self.data.len() + self.padding.len() + 3,
-    )));
+    ));
     writer.write_u32(usize_to_u32(self.data.len(), "EMR_GLSRECORD data size")?)?;
     writer.write_all(&self.data)?;
     write_emf_record_alignment_padding(&mut writer, &self.padding, "EMR_GLSRECORD")?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -6617,9 +6405,9 @@ impl EmrGlsBoundedRecord {
   }
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       20 + self.data.len() + self.padding.len() + 3,
-    )));
+    ));
     self.bounds.write_to(&mut writer)?;
     writer.write_u32(usize_to_u32(
       self.data.len(),
@@ -6627,7 +6415,7 @@ impl EmrGlsBoundedRecord {
     )?)?;
     writer.write_all(&self.data)?;
     write_emf_record_alignment_padding(&mut writer, &self.padding, "EMR_GLSBOUNDEDRECORD")?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -6733,7 +6521,7 @@ impl EmrSetLinkedUfis {
   }
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(12 + self.ufis.len() * 8)));
+    let mut writer = Writer::new(Vec::with_capacity(12 + self.ufis.len() * 8));
     writer.write_u32(usize_to_u32(
       self.ufis.len(),
       "EMR_SETLINKEDUFIS UFI count",
@@ -6742,7 +6530,7 @@ impl EmrSetLinkedUfis {
       ufi.write_to(&mut writer)?;
     }
     writer.write_all(&self.reserved)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -6781,9 +6569,9 @@ impl EmrColorProfile {
 
   pub fn to_data(&self) -> Result<Vec<u8>> {
     let name = self.name.encoded_bytes()?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       12 + name.len() + self.data.len() + self.padding.len() + 3,
-    )));
+    ));
     writer.write_u32(self.flags)?;
     writer.write_u32(usize_to_u32(name.len(), "EMR_SETICMPROFILE name size")?)?;
     writer.write_u32(usize_to_u32(
@@ -6793,7 +6581,7 @@ impl EmrColorProfile {
     writer.write_all(&name)?;
     writer.write_all(&self.data)?;
     write_emf_record_alignment_padding(&mut writer, &self.padding, "EMR_SETICMPROFILE")?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -6855,9 +6643,9 @@ impl EmrColorMatchToTargetW {
   pub fn to_data(&self) -> Result<Vec<u8>> {
     validate_emr_color_match_to_target_w(self)?;
     let name = self.name.encoded_bytes()?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       16 + name.len() + self.data.len() + self.padding.len() + 3,
-    )));
+    ));
     writer.write_u32(self.action)?;
     writer.write_u32(self.flags)?;
     writer.write_u32(usize_to_u32(
@@ -6871,7 +6659,7 @@ impl EmrColorMatchToTargetW {
     writer.write_all(&name)?;
     writer.write_all(&self.data)?;
     write_emf_record_alignment_padding(&mut writer, &self.padding, "EMR_COLORMATCHTOTARGETW")?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -6977,9 +6765,9 @@ impl EmrExtTextOut {
       validate_record_relative_alignment(offset, 4, "EMR_EXTTEXTOUT offDx")?;
       offset
     };
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       fixed_size + text_bytes.len() + self.text.dx.len() * 4 + 4,
-    )));
+    ));
     self.bounds.write_to(&mut writer)?;
     writer.write_u32(self.graphics_mode)?;
     writer.write_f32(self.ex_scale)?;
@@ -7010,7 +6798,7 @@ impl EmrExtTextOut {
       }
     }
     write_emf_record_alignment_padding(&mut writer, &self.padding, "EMR_EXTTEXTOUT")?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -7096,7 +6884,7 @@ impl EmrPolyTextOut {
   pub fn to_data(&self, wide: bool) -> Result<Vec<u8>> {
     validate_emr_poly_text_out(self, wide)?;
     let layouts = layout_emr_texts(&self.texts, wide, 8 + 32)?;
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut writer = Writer::new(Vec::new());
     self.bounds.write_to(&mut writer)?;
     writer.write_u32(self.graphics_mode)?;
     writer.write_f32(self.ex_scale)?;
@@ -7150,7 +6938,7 @@ impl EmrPolyTextOut {
       }
     }
     write_emf_record_alignment_padding(&mut writer, &self.padding, "EMR_POLYTEXTOUT")?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -7242,9 +7030,9 @@ impl EmrSmallTextOut {
       } else {
         None
       };
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       28 + if has_bounds { 16 } else { 0 } + text_bytes.len() + self.padding.len() + 3,
-    )));
+    ));
     writer.write_i32(self.reference.x)?;
     writer.write_i32(self.reference.y)?;
     writer.write_u32(usize_to_u32(
@@ -7260,7 +7048,7 @@ impl EmrSmallTextOut {
     }
     writer.write_all(&text_bytes)?;
     write_emf_record_alignment_padding(&mut writer, &self.padding, "EMR_SMALLTEXTOUT")?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -7388,7 +7176,7 @@ fn write_dib_brush_data(
   validate_emr_created_object_index(brush_index, record_name, "ihBrush")?;
   validate_dib_color_usage(color_usage, "EMF DIB brush ColorUsage")?;
   let layout = layout_bitmap_buffer(24, bitmap, record_name)?;
-  let mut writer = Writer::new(Cursor::new(Vec::with_capacity(layout.data_end + 3)));
+  let mut writer = Writer::new(Vec::with_capacity(layout.data_end + 3));
   writer.write_u32(brush_index)?;
   writer.write_u32(color_usage)?;
   writer.write_u32(usize_to_u32(
@@ -7403,7 +7191,7 @@ fn write_dib_brush_data(
   writer.write_u32(usize_to_u32(bitmap.bitmap_bits.len(), "bitmap bits size")?)?;
   write_bitmap_buffer(&mut writer, bitmap)?;
   write_emf_record_alignment_padding(&mut writer, padding, record_name)?;
-  Ok(writer.into_inner().into_inner())
+  Ok(writer.into_inner())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -7461,9 +7249,7 @@ impl EmrSetDiBitsToDevice {
   pub fn to_data(&self) -> Result<Vec<u8>> {
     validate_dib_color_usage(self.color_usage, "EMR_SETDIBITSTODEVICE ColorUsage")?;
     let layout = layout_bitmap_buffer(68, &self.bitmap, "EMR_SETDIBITSTODEVICE")?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
-      layout.data_end + self.padding.len() + 3,
-    )));
+    let mut writer = Writer::new(Vec::with_capacity(layout.data_end + self.padding.len() + 3));
     self.bounds.write_to(&mut writer)?;
     self.dest.write_to(&mut writer)?;
     self.source.write_to(&mut writer)?;
@@ -7488,7 +7274,7 @@ impl EmrSetDiBitsToDevice {
     writer.write_u32(self.scan_lines)?;
     write_bitmap_buffer(&mut writer, &self.bitmap)?;
     write_emf_record_alignment_padding(&mut writer, &self.padding, "EMR_SETDIBITSTODEVICE")?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -7555,9 +7341,7 @@ impl EmrStretchDiBits {
   pub fn to_data(&self) -> Result<Vec<u8>> {
     validate_dib_color_usage(self.color_usage, "EMR_STRETCHDIBITS ColorUsage")?;
     let layout = layout_bitmap_buffer(72, &self.bitmap, "EMR_STRETCHDIBITS")?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
-      layout.data_end + self.padding.len() + 3,
-    )));
+    let mut writer = Writer::new(Vec::with_capacity(layout.data_end + self.padding.len() + 3));
     self.bounds.write_to(&mut writer)?;
     self.dest.write_to(&mut writer)?;
     self.source.write_to(&mut writer)?;
@@ -7582,7 +7366,7 @@ impl EmrStretchDiBits {
     self.dest_size.write_to(&mut writer)?;
     write_bitmap_buffer(&mut writer, &self.bitmap)?;
     write_emf_record_alignment_padding(&mut writer, &self.padding, "EMR_STRETCHDIBITS")?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -7876,7 +7660,7 @@ impl EmrMaskBlt {
       .checked_add(self.padding.len())
       .and_then(|size| size.checked_add(3))
       .ok_or_else(|| Error::invalid(0, "EMR_MASKBLT serialized size overflows"))?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(capacity)));
+    let mut writer = Writer::new(Vec::with_capacity(capacity));
     self.bounds.write_to(&mut writer)?;
     self.dest.write_to(&mut writer)?;
     self.dest_size.write_to(&mut writer)?;
@@ -7915,7 +7699,7 @@ impl EmrMaskBlt {
         "EMR_MASKBLT",
       )?,
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -8018,7 +7802,7 @@ impl EmrPlgBlt {
       .checked_add(self.padding.len())
       .and_then(|size| size.checked_add(3))
       .ok_or_else(|| Error::invalid(0, "EMR_PLGBLT serialized size overflows"))?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(capacity)));
+    let mut writer = Writer::new(Vec::with_capacity(capacity));
     self.bounds.write_to(&mut writer)?;
     for point in self.dest {
       point.write_to(&mut writer)?;
@@ -8057,7 +7841,7 @@ impl EmrPlgBlt {
         "EMR_PLGBLT",
       )?,
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -8387,9 +8171,9 @@ impl EmrEpsData {
   }
 
   pub fn to_bytes(&self) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(self.size_data as usize)));
+    let mut writer = Writer::new(Vec::with_capacity(self.size_data as usize));
     self.write_to(&mut writer)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -8821,7 +8605,7 @@ impl EmrComment {
           .checked_add(payload_len)
           .and_then(|size| size.checked_add(alignment_padding.len()))
           .ok_or_else(|| Error::invalid(0, "EMF+ comment size overflows usize"))?;
-        let mut writer = Writer::new(Cursor::new(Vec::with_capacity(capacity)));
+        let mut writer = Writer::new(Vec::with_capacity(capacity));
         writer.write_u32(usize_to_u32(payload_len + 4, "EMR_COMMENT data size")?)?;
         writer.write_u32(EMR_COMMENT_EMFPLUS)?;
         for record in records {
@@ -8829,7 +8613,7 @@ impl EmrComment {
         }
         writer.write_all(emf_plus_trailing_data)?;
         write_emr_comment_alignment_padding(&mut writer, alignment_padding)?;
-        Ok(writer.into_inner().into_inner())
+        Ok(writer.into_inner())
       }
       Self::EmfSpool {
         spool_identifier,
@@ -8840,43 +8624,43 @@ impl EmrComment {
         let payload_len = 8usize
           .checked_add(data.len())
           .ok_or_else(|| Error::invalid(0, "EMR_COMMENT_EMFSPOOL size overflows"))?;
-        let mut writer = Writer::new(Cursor::new(Vec::with_capacity(payload_len + 4)));
+        let mut writer = Writer::new(Vec::with_capacity(payload_len + 4));
         writer.write_u32(usize_to_u32(payload_len, "EMR_COMMENT_EMFSPOOL data size")?)?;
         writer.write_u32(EMR_COMMENT_EMFSPOOL)?;
         writer.write_u32(*spool_identifier)?;
         writer.write_all(data)?;
         write_emr_comment_alignment_padding(&mut writer, alignment_padding)?;
-        Ok(writer.into_inner().into_inner())
+        Ok(writer.into_inner())
       }
       Self::Public {
         comment,
         alignment_padding,
       } => {
-        let mut payload = Writer::new(Cursor::new(Vec::new()));
+        let mut payload = Writer::new(Vec::new());
         payload.write_u32(comment.identifier())?;
         comment.write_to(&mut payload)?;
-        let payload = payload.into_inner().into_inner();
+        let payload = payload.into_inner();
         let data_size = payload
           .len()
           .checked_add(4)
           .ok_or_else(|| Error::invalid(0, "EMR_COMMENT_PUBLIC size overflows"))?;
-        let mut writer = Writer::new(Cursor::new(Vec::with_capacity(4 + data_size)));
+        let mut writer = Writer::new(Vec::with_capacity(4 + data_size));
         writer.write_u32(usize_to_u32(data_size, "EMR_COMMENT_PUBLIC data size")?)?;
         writer.write_u32(EMR_COMMENT_PUBLIC)?;
         writer.write_all(&payload)?;
         write_emr_comment_alignment_padding(&mut writer, alignment_padding)?;
-        Ok(writer.into_inner().into_inner())
+        Ok(writer.into_inner())
       }
       Self::PrivateData {
         data,
         alignment_padding,
       } => {
         validate_emr_private_data(data, alignment_padding)?;
-        let mut writer = Writer::new(Cursor::new(Vec::with_capacity(4 + data.len())));
+        let mut writer = Writer::new(Vec::with_capacity(4 + data.len()));
         writer.write_u32(usize_to_u32(data.len(), "EMR_COMMENT data size")?)?;
         writer.write_all(data)?;
         write_emr_comment_alignment_padding(&mut writer, alignment_padding)?;
-        Ok(writer.into_inner().into_inner())
+        Ok(writer.into_inner())
       }
       Self::Raw {
         data_size,
@@ -8885,12 +8669,12 @@ impl EmrComment {
         alignment_padding,
       } => {
         validate_emr_raw_comment(*data_size, *identifier, data, alignment_padding)?;
-        let mut writer = Writer::new(Cursor::new(Vec::with_capacity(8 + data.len())));
+        let mut writer = Writer::new(Vec::with_capacity(8 + data.len()));
         writer.write_u32(*data_size)?;
         writer.write_u32(*identifier)?;
         writer.write_all(data)?;
         write_emr_comment_alignment_padding(&mut writer, alignment_padding)?;
-        Ok(writer.into_inner().into_inner())
+        Ok(writer.into_inner())
       }
     }
   }
@@ -9004,9 +8788,9 @@ impl EmfHeader {
   }
 
   fn to_record_data_unchecked(&self) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut writer = Writer::new(Vec::new());
     self.write_to(&mut writer)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 
   pub fn fixed_header_record_size(&self) -> Result<usize> {
@@ -9218,12 +9002,9 @@ fn object_record<T: SdkWrite + SdkSize>(
 ) -> Result<EmfRecord> {
   let capacity = usize::try_from(value.sdk_size())
     .map_err(|_| Error::invalid(0, "EMF object size overflows usize"))?;
-  let mut writer = Writer::new(Cursor::new(Vec::with_capacity(capacity)));
+  let mut writer = Writer::new(Vec::with_capacity(capacity));
   value.write_to(&mut writer)?;
-  Ok(EmfRecord::new(
-    record_type.raw(),
-    writer.into_inner().into_inner(),
-  ))
+  Ok(EmfRecord::new(record_type.raw(), writer.into_inner()))
 }
 
 fn no_data_record(record_type: EmfRecordType) -> EmfRecord {
@@ -9940,7 +9721,7 @@ fn write_bit_blt_data(
     .checked_add(padding.len())
     .and_then(|size| size.checked_add(3))
     .ok_or_else(|| Error::invalid(0, format!("{record_name} serialized size overflows")))?;
-  let mut writer = Writer::new(Cursor::new(Vec::with_capacity(capacity)));
+  let mut writer = Writer::new(Vec::with_capacity(capacity));
   bounds.write_to(&mut writer)?;
   dest.write_to(&mut writer)?;
   dest_size.write_to(&mut writer)?;
@@ -9972,7 +9753,7 @@ fn write_bit_blt_data(
     write_bitmap_buffer(&mut writer, bitmap)?;
   }
   write_emf_record_alignment_padding(&mut writer, padding, record_name)?;
-  Ok(writer.into_inner().into_inner())
+  Ok(writer.into_inner())
 }
 
 fn align_to_u32(value: usize) -> usize {
@@ -10038,6 +9819,133 @@ mod tests {
     bytes.extend_from_slice(&20u32.to_le_bytes());
     bytes.extend_from_slice(&[0; 12]);
     bytes
+  }
+
+  fn valid_file() -> EmfMetafile {
+    let mut data = minimal_emf();
+    data[104..].copy_from_slice(&20u32.to_le_bytes());
+    EmfMetafile::from_bytes(&data).unwrap()
+  }
+
+  #[test]
+  fn edited_emf_requires_a_unique_terminal_eof() {
+    let mut file = valid_file();
+    for replace in [false, true] {
+      let mut edited = file.clone();
+      if replace {
+        edited.records.pop();
+      }
+      edited
+        .records
+        .push(EmfRecordData::SaveDc.to_record().unwrap());
+      edited.refresh_header_metrics().unwrap();
+      let errors = crate::Metafile::Emf(edited).validate();
+      assert_eq!(errors.len(), 1);
+      assert_eq!(errors[0].kind, crate::ValidationErrorKind::InvalidStructure);
+    }
+    file.records.push(file.records[1].clone());
+    file.refresh_header_metrics().unwrap();
+    assert!(file.validate_header_metrics().is_err());
+  }
+
+  #[test]
+  fn fixed_record_validation_matches_typed_reads() {
+    use EmfRecordType::*;
+    for (kind, len) in [
+      (SelectObject, 4),
+      (DeleteObject, 4),
+      (MoveToEx, 4),
+      (LineTo, 12),
+    ] {
+      let mut file = valid_file();
+      let item = EmfRecord::new(kind.raw(), vec![0; len]);
+      assert!(item.parse_data().is_err());
+      file.records.insert(1, item);
+      file.refresh_header_metrics().unwrap();
+      let errors = crate::Metafile::Emf(file).validate();
+      assert_eq!(errors[0].kind, crate::ValidationErrorKind::InvalidRecord);
+      assert_eq!(errors[0].offset, 88);
+    }
+  }
+
+  #[test]
+  fn continued_brush_validation_spans_comments() {
+    use crate::emfplus::*;
+    let brush = EmfPlusObjectData::Brush(EmfPlusBrushObject {
+      version: EmfPlusGraphicsVersion {
+        value: (EMFPLUS_METAFILE_SIGNATURE << 12) | 2,
+      },
+      brush_type: EmfPlusBrushType::SolidColor.raw(),
+      brush_data: vec![1, 2, 3, 255],
+    });
+    for size in [4, 8, 12] {
+      let parts = EmfPlusRecord::from_continued_object(1, &brush, size).unwrap();
+      let mut assembler = EmfPlusObjectAssembler::default();
+      for part in &parts {
+        assert_eq!(assembler.rebuild_typed(part.as_ref()).unwrap(), *part);
+      }
+      assembler.finish().unwrap();
+      for split in [1, parts.len()] {
+        let pack = |parts: &[EmfPlusRecord]| {
+          let mut file = valid_file();
+          for (index, chunk) in parts.chunks(split).enumerate() {
+            let comment = EmfRecordData::Comment(EmrComment::EmfPlus {
+              records: chunk.to_vec(),
+              emf_plus_trailing_data: Vec::new(),
+              alignment_padding: Vec::new(),
+            });
+            file.records.insert(index + 1, comment.to_record().unwrap());
+          }
+          file.refresh_header_metrics().unwrap();
+          crate::Metafile::Emf(file)
+        };
+        let good = pack(&parts);
+        let bytes = good.to_bytes().unwrap();
+        let errors = good.validate();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(crate::Metafile::from_bytes(&bytes).unwrap(), good);
+        if parts.len() > 1 {
+          let incomplete = pack(&parts[..parts.len() - 1]);
+          let errors = incomplete.validate();
+          assert_eq!(errors.len(), 1);
+          assert_eq!(errors[0].kind, crate::ValidationErrorKind::InvalidStructure);
+          assert_eq!(errors[0].offset, 104);
+          assert!(matches!(
+            errors[0].location,
+            crate::ValidationLocation::EmfPlus {
+              comment_index: 1,
+              index: 0,
+              ..
+            }
+          ));
+          let mut changed = parts.clone();
+          changed[1].flags ^= 1;
+          assert!(!pack(&changed).validate().is_empty());
+
+          let mut terminated = vec![parts[0].clone()];
+          terminated.push(
+            EmfPlusRecord::from_data(&EmfPlusRecordData::Eof, EmfPlusRecordFlags::empty()).unwrap(),
+          );
+          let errors = pack(&terminated).validate();
+          assert_eq!(errors.len(), 1);
+          assert_eq!(errors[0].offset, 104);
+          assert_eq!(errors[0].kind, crate::ValidationErrorKind::InvalidStructure);
+
+          let mut flagged = parts.clone();
+          let last = flagged.last_mut().unwrap();
+          last.flags |= 0x8000;
+          last.total_object_size = parts[0].total_object_size;
+          let mut assembler = EmfPlusObjectAssembler::default();
+          for part in &flagged {
+            assert_eq!(assembler.rebuild_typed(part.as_ref()).unwrap(), *part);
+          }
+          assembler.finish().unwrap();
+          let errors = pack(&flagged).validate();
+          assert_eq!(errors.len(), 1);
+          assert_eq!(errors[0].kind, crate::ValidationErrorKind::InvalidStructure);
+        }
+      }
+    }
   }
 
   fn identity_xform() -> XForm {
@@ -12537,6 +12445,12 @@ mod tests {
       assert!(trailing_record.parse_data().is_err());
     }
 
+    let validate_emf_path_brackets = |records: &[EmfRecord]| {
+      let mut file = valid_file();
+      file.records.splice(1..1, records.iter().cloned());
+      file.refresh_header_metrics()?;
+      file.validate_header_metrics()
+    };
     let begin = EmfRecordData::BeginPath.to_record().unwrap();
     let end = EmfRecordData::EndPath.to_record().unwrap();
     let abort = EmfRecordData::AbortPath.to_record().unwrap();

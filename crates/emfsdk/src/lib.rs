@@ -171,6 +171,37 @@ mod tests {
   }
 
   #[test]
+  fn edited_wmf_header_is_checked_before_writing() {
+    let mut file = Metafile::from_bytes(&minimal_wmf()).unwrap();
+    let Metafile::Wmf(wmf) = &mut file else {
+      unreachable!()
+    };
+    wmf.header.version = u16::MAX;
+    let errors = file.validate();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].kind, ValidationErrorKind::InvalidStructure);
+    assert!(file.to_bytes().is_err());
+  }
+
+  #[test]
+  fn edited_wmf_requires_a_unique_terminal_eof() {
+    for replace in [false, true] {
+      let mut file = Metafile::from_bytes(&minimal_wmf()).unwrap();
+      let Metafile::Wmf(wmf) = &mut file else {
+        unreachable!()
+      };
+      if replace {
+        wmf.records.pop();
+      }
+      wmf.records.push(WmfRecordData::SaveDc.to_record().unwrap());
+      file.refresh_header_metrics().unwrap();
+      let errors = file.validate();
+      assert_eq!(errors.len(), 1);
+      assert_eq!(errors[0].kind, ValidationErrorKind::InvalidStructure);
+    }
+  }
+
+  #[test]
   fn validation_reports_trailing_bytes_without_changing_them() {
     let mut bytes = minimal_wmf();
     bytes.extend_from_slice(&[0xAA, 0xBB]);

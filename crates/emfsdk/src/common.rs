@@ -69,6 +69,72 @@ pub trait SdkEnumValue: Copy + Sized {
   fn raw(self) -> Self::Repr;
 }
 
+// Derived enums share generic wire I/O. Manual SdkEnumValue impls keep their own I/O.
+#[doc(hidden)]
+pub trait DerivedEnum: SdkEnumValue {
+  const NAME: &'static str;
+}
+
+trait EnumRepr: Sized + std::fmt::Display {
+  fn read<R: Read + Seek>(reader: &mut Reader<R>) -> Result<Self>;
+  fn write<W: Write>(self, writer: &mut Writer<W>) -> Result<()>;
+}
+
+macro_rules! enum_repr {
+  ($($ty:ty => $read:ident, $write:ident;)*) => {$(
+    impl EnumRepr for $ty {
+      fn read<R: Read + Seek>(reader: &mut Reader<R>) -> Result<Self> {
+        reader.$read()
+      }
+
+      fn write<W: Write>(self, writer: &mut Writer<W>) -> Result<()> {
+        writer.$write(self)
+      }
+    }
+  )*};
+}
+
+enum_repr! {
+  u8 => read_u8, write_u8;
+  i8 => read_i8, write_i8;
+  u16 => read_u16, write_u16;
+  i16 => read_i16, write_i16;
+  u32 => read_u32, write_u32;
+  i32 => read_i32, write_i32;
+  u64 => read_u64, write_u64;
+  i64 => read_i64, write_i64;
+}
+
+impl<T: DerivedEnum> SdkRead for T
+where
+  T::Repr: EnumRepr,
+{
+  fn read_from<R: Read + Seek>(reader: &mut Reader<R>) -> Result<Self> {
+    let offset = reader.position()?;
+    let value = T::Repr::read(reader)?;
+    T::from_raw(value)
+      .ok_or_else(|| Error::invalid(offset, format!("invalid {} enum value: {value}", T::NAME)))
+  }
+}
+
+impl<T: DerivedEnum> SdkWrite for T
+where
+  T::Repr: EnumRepr,
+{
+  fn write_to<W: Write>(&self, writer: &mut Writer<W>) -> Result<()> {
+    self.raw().write(writer)
+  }
+}
+
+impl<T: DerivedEnum> SdkSize for T
+where
+  T::Repr: EnumRepr,
+{
+  fn sdk_size(&self) -> u64 {
+    std::mem::size_of::<T::Repr>() as u64
+  }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnknownRecord {
   pub record_type: u32,

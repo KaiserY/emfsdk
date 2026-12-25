@@ -11,13 +11,6 @@ pub(super) struct Extents {
 }
 
 impl Extents {
-  pub fn record(self, data: &[u8], pos: usize, kind: u32, size: usize) -> Self {
-    let Some(payload) = data.get(pos + 8..pos + size) else {
-      return self;
-    };
-    self.record_payload(data, kind, payload)
-  }
-
   pub fn record_payload(mut self, header: &[u8], kind: u32, payload: &[u8]) -> Self {
     let value = |offset: usize| read_i32(payload, offset - 8).ok();
     if kind == EMR_SET_MAP_MODE {
@@ -195,7 +188,7 @@ mod tests {
     for value in fields {
       data.extend_from_slice(&value.to_le_bytes());
     }
-    state.record(&data, pos, kind, 8 + fields.len() * 4)
+    state.record_payload(&data, kind, &data[pos + 8..])
   }
   fn initial() -> Extents {
     Extents {

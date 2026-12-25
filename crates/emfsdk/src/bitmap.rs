@@ -517,7 +517,7 @@ impl DibColorTable {
       Self::None { trailing_data } => Some(trailing_data.len()),
     }
     .ok_or_else(|| Error::invalid(0, "DIB color table size overflows usize"))?;
-    let mut writer = Writer::new(std::io::Cursor::new(Vec::with_capacity(capacity)));
+    let mut writer = Writer::new(Vec::with_capacity(capacity));
     match self {
       Self::RgbQuads {
         entries,
@@ -539,7 +539,7 @@ impl DibColorTable {
       }
       Self::None { trailing_data } => writer.write_all(trailing_data)?,
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -574,13 +574,13 @@ impl DibBitmapInfo {
   }
 
   pub fn to_bytes(&self) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(std::io::Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       self.header.sdk_size() as usize + self.color_table.len(),
-    )));
+    ));
     validate_dib_bitmap_info(self)?;
     self.header.write_to(&mut writer)?;
     writer.write_all(&self.color_table)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 
   pub fn compression_kind(&self) -> Option<BitmapCompression> {

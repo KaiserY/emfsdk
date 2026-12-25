@@ -22,6 +22,7 @@ use tiny_skia_path::{
 use vello_cpu::peniko::Fill;
 
 mod area_raster;
+mod bgr;
 mod bitmap_picture;
 mod emf_mapping;
 mod emf_plus_driver_string;
@@ -49,7 +50,8 @@ use crate::bitmap::{
 };
 use crate::common::{Reader, SdkEnumValue};
 use crate::emf::{
-  EmfRecordData, EmfRecordRef, EmrAlphaBlend, EmrAlphaFormat, EmrMapMode, EmrPenLineStyle,
+  EMR_COMMENT_EMFPLUS, ENHMETA_STOCK_OBJECT, EmfRecordData, EmfRecordRef, EmfRecordType,
+  EmrAlphaBlend, EmrAlphaFormat, EmrMapMode, EmrPenLineStyle,
 };
 use crate::emfplus::{
   EmfPlusBitmapPayload, EmfPlusBrushData, EmfPlusBrushRef, EmfPlusDrawArcData,
@@ -86,64 +88,64 @@ const EMF_DEVICE_WIDTH_OFFSET: usize = 72;
 const EMF_DEVICE_HEIGHT_OFFSET: usize = 76;
 const EMF_MILLIMETERS_WIDTH_OFFSET: usize = 80;
 const EMF_MILLIMETERS_HEIGHT_OFFSET: usize = 84;
-const EMR_EOF: u32 = 14;
-const EMR_POLYBEZIER: u32 = 2;
-const EMR_POLYGON: u32 = 3;
-const EMR_POLYLINE: u32 = 4;
-const EMR_POLYBEZIER_TO: u32 = 5;
-const EMR_POLYLINE_TO: u32 = 6;
-const EMR_POLYPOLYLINE: u32 = 7;
-const EMR_POLYPOLYGON: u32 = 8;
-const EMR_SET_WINDOW_EXT_EX: u32 = 9;
-const EMR_SET_WINDOW_ORG_EX: u32 = 10;
-const EMR_SET_VIEWPORT_EXT_EX: u32 = 11;
-const EMR_SET_VIEWPORT_ORG_EX: u32 = 12;
-const EMR_SET_PIXEL_V: u32 = 15;
-const EMR_SET_MAP_MODE: u32 = 17;
-const EMR_SET_ROP_2: u32 = 20;
-const EMR_SET_TEXT_ALIGN: u32 = 22;
-const EMR_SET_TEXT_COLOR: u32 = 24;
-const EMR_OFFSET_CLIP_RGN: u32 = 26;
-const EMR_MOVE_TO_EX: u32 = 27;
-const EMR_SET_META_RGN: u32 = 28;
-const EMR_EXCLUDE_CLIP_RECT: u32 = 29;
-const EMR_INTERSECT_CLIP_RECT: u32 = 30;
-const EMR_SCALE_VIEWPORT_EXT_EX: u32 = 31;
-const EMR_SCALE_WINDOW_EXT_EX: u32 = 32;
-const EMR_SAVE_DC: u32 = 33;
-const EMR_RESTORE_DC: u32 = 34;
-const EMR_SET_WORLD_TRANSFORM: u32 = 35;
-const EMR_MODIFY_WORLD_TRANSFORM: u32 = 36;
-const EMR_SELECT_OBJECT: u32 = 37;
-const EMR_CREATE_PEN: u32 = 38;
-const EMR_CREATE_BRUSH_INDIRECT: u32 = 39;
-const EMR_DELETE_OBJECT: u32 = 40;
-const EMR_ELLIPSE: u32 = 42;
-const EMR_RECTANGLE: u32 = 43;
-const EMR_ROUND_RECT: u32 = 44;
-const EMR_ARC: u32 = 45;
-const EMR_CHORD: u32 = 46;
-const EMR_PIE: u32 = 47;
-const EMR_LINE_TO: u32 = 54;
-const EMR_BIT_BLT: u32 = 76;
-const EMR_STRETCH_BLT: u32 = 77;
-const EMR_MASK_BLT: u32 = 78;
-const EMR_SET_DIBITS_TO_DEVICE: u32 = 80;
-const EMR_STRETCH_DIBITS: u32 = 81;
-const EMR_EXT_CREATE_FONT_INDIRECT_W: u32 = 82;
-const EMR_EXT_TEXTOUT_A: u32 = 83;
-const EMR_EXT_TEXTOUT_W: u32 = 84;
-const EMR_POLYBEZIER16: u32 = 85;
-const EMR_POLYGON16: u32 = 86;
-const EMR_POLYLINE16: u32 = 87;
-const EMR_POLYBEZIER_TO16: u32 = 88;
-const EMR_POLYLINE_TO16: u32 = 89;
-const EMR_POLYPOLYLINE16: u32 = 90;
-const EMR_POLYPOLYGON16: u32 = 91;
-const EMR_EXT_CREATE_PEN: u32 = 95;
-const EMR_ALPHA_BLEND: u32 = 114;
-const EMR_SELECT_CLIP_PATH: u32 = 67;
-const EMR_EXT_SELECT_CLIP_RGN: u32 = 75;
+const EMR_EOF: u32 = EmfRecordType::Eof as u32;
+const EMR_POLYBEZIER: u32 = EmfRecordType::PolyBezier as u32;
+const EMR_POLYGON: u32 = EmfRecordType::Polygon as u32;
+const EMR_POLYLINE: u32 = EmfRecordType::Polyline as u32;
+const EMR_POLYBEZIER_TO: u32 = EmfRecordType::PolyBezierTo as u32;
+const EMR_POLYLINE_TO: u32 = EmfRecordType::PolylineTo as u32;
+const EMR_POLYPOLYLINE: u32 = EmfRecordType::PolyPolyline as u32;
+const EMR_POLYPOLYGON: u32 = EmfRecordType::PolyPolygon as u32;
+const EMR_SET_WINDOW_EXT_EX: u32 = EmfRecordType::SetWindowExtEx as u32;
+const EMR_SET_WINDOW_ORG_EX: u32 = EmfRecordType::SetWindowOrgEx as u32;
+const EMR_SET_VIEWPORT_EXT_EX: u32 = EmfRecordType::SetViewportExtEx as u32;
+const EMR_SET_VIEWPORT_ORG_EX: u32 = EmfRecordType::SetViewportOrgEx as u32;
+const EMR_SET_PIXEL_V: u32 = EmfRecordType::SetPixelV as u32;
+const EMR_SET_MAP_MODE: u32 = EmfRecordType::SetMapMode as u32;
+const EMR_SET_ROP_2: u32 = EmfRecordType::SetRop2 as u32;
+const EMR_SET_TEXT_ALIGN: u32 = EmfRecordType::SetTextAlign as u32;
+const EMR_SET_TEXT_COLOR: u32 = EmfRecordType::SetTextColor as u32;
+const EMR_OFFSET_CLIP_RGN: u32 = EmfRecordType::OffsetClipRgn as u32;
+const EMR_MOVE_TO_EX: u32 = EmfRecordType::MoveToEx as u32;
+const EMR_SET_META_RGN: u32 = EmfRecordType::SetMetaRgn as u32;
+const EMR_EXCLUDE_CLIP_RECT: u32 = EmfRecordType::ExcludeClipRect as u32;
+const EMR_INTERSECT_CLIP_RECT: u32 = EmfRecordType::IntersectClipRect as u32;
+const EMR_SCALE_VIEWPORT_EXT_EX: u32 = EmfRecordType::ScaleViewportExtEx as u32;
+const EMR_SCALE_WINDOW_EXT_EX: u32 = EmfRecordType::ScaleWindowExtEx as u32;
+const EMR_SAVE_DC: u32 = EmfRecordType::SaveDc as u32;
+const EMR_RESTORE_DC: u32 = EmfRecordType::RestoreDc as u32;
+const EMR_SET_WORLD_TRANSFORM: u32 = EmfRecordType::SetWorldTransform as u32;
+const EMR_MODIFY_WORLD_TRANSFORM: u32 = EmfRecordType::ModifyWorldTransform as u32;
+const EMR_SELECT_OBJECT: u32 = EmfRecordType::SelectObject as u32;
+const EMR_CREATE_PEN: u32 = EmfRecordType::CreatePen as u32;
+const EMR_CREATE_BRUSH_INDIRECT: u32 = EmfRecordType::CreateBrushIndirect as u32;
+const EMR_DELETE_OBJECT: u32 = EmfRecordType::DeleteObject as u32;
+const EMR_ELLIPSE: u32 = EmfRecordType::Ellipse as u32;
+const EMR_RECTANGLE: u32 = EmfRecordType::Rectangle as u32;
+const EMR_ROUND_RECT: u32 = EmfRecordType::RoundRect as u32;
+const EMR_ARC: u32 = EmfRecordType::Arc as u32;
+const EMR_CHORD: u32 = EmfRecordType::Chord as u32;
+const EMR_PIE: u32 = EmfRecordType::Pie as u32;
+const EMR_LINE_TO: u32 = EmfRecordType::LineTo as u32;
+const EMR_BIT_BLT: u32 = EmfRecordType::BitBlt as u32;
+const EMR_STRETCH_BLT: u32 = EmfRecordType::StretchBlt as u32;
+const EMR_MASK_BLT: u32 = EmfRecordType::MaskBlt as u32;
+const EMR_SET_DIBITS_TO_DEVICE: u32 = EmfRecordType::SetDiBitsToDevice as u32;
+const EMR_STRETCH_DIBITS: u32 = EmfRecordType::StretchDiBits as u32;
+const EMR_EXT_CREATE_FONT_INDIRECT_W: u32 = EmfRecordType::ExtCreateFontIndirectW as u32;
+const EMR_EXT_TEXTOUT_A: u32 = EmfRecordType::ExtTextOutA as u32;
+const EMR_EXT_TEXTOUT_W: u32 = EmfRecordType::ExtTextOutW as u32;
+const EMR_POLYBEZIER16: u32 = EmfRecordType::PolyBezier16 as u32;
+const EMR_POLYGON16: u32 = EmfRecordType::Polygon16 as u32;
+const EMR_POLYLINE16: u32 = EmfRecordType::Polyline16 as u32;
+const EMR_POLYBEZIER_TO16: u32 = EmfRecordType::PolyBezierTo16 as u32;
+const EMR_POLYLINE_TO16: u32 = EmfRecordType::PolylineTo16 as u32;
+const EMR_POLYPOLYLINE16: u32 = EmfRecordType::PolyPolyline16 as u32;
+const EMR_POLYPOLYGON16: u32 = EmfRecordType::PolyPolygon16 as u32;
+const EMR_EXT_CREATE_PEN: u32 = EmfRecordType::ExtCreatePen as u32;
+const EMR_ALPHA_BLEND: u32 = EmfRecordType::AlphaBlend as u32;
+const EMR_SELECT_CLIP_PATH: u32 = EmfRecordType::SelectClipPath as u32;
+const EMR_EXT_SELECT_CLIP_RGN: u32 = EmfRecordType::ExtSelectClipRgn as u32;
 const EMR_BITMAP_DEST_X_OFFSET: usize = 24;
 const EMR_BITMAP_DEST_Y_OFFSET: usize = 28;
 const EMR_BITMAP_SOURCE_WIDTH_OFFSET: usize = 40;
@@ -168,7 +170,6 @@ const EMR_BLT_BITS_OFFSET_OFFSET: usize = 92;
 const EMR_BLT_BITS_SIZE_OFFSET: usize = 96;
 const EMR_STRETCH_BLT_SOURCE_WIDTH_OFFSET: usize = 100;
 const EMR_STRETCH_BLT_SOURCE_HEIGHT_OFFSET: usize = 104;
-const ENHMETA_STOCK_OBJECT: u32 = 0x8000_0000;
 const WHITE_BRUSH: u32 = ENHMETA_STOCK_OBJECT;
 const BLACK_BRUSH: u32 = ENHMETA_STOCK_OBJECT | 4;
 const NULL_BRUSH: u32 = ENHMETA_STOCK_OBJECT | 5;
@@ -179,8 +180,7 @@ const MWT_IDENTITY: u32 = 1;
 const MWT_LEFTMULTIPLY: u32 = 2;
 const MWT_RIGHTMULTIPLY: u32 = 3;
 const MWT_SET: u32 = 4;
-const EMR_COMMENT: u32 = 70;
-const EMR_COMMENT_EMFPLUS: u32 = 0x2B46_4D45;
+const EMR_COMMENT: u32 = EmfRecordType::Comment as u32;
 const LOGFONT_FACE_NAME_CHARS: usize = 32;
 // values and keeps DIB scanlines aligned to four bytes.
 const RGB_BYTES_PER_PIXEL: usize = 3;
@@ -1720,22 +1720,17 @@ fn extract_emf_text_runs(data: &[u8], options: RenderOptions) -> Vec<MetafileTex
   let mut runs = Vec::new();
   let mut requires_raster_backdrop = false;
   while pos + EMF_RECORD_HEADER_SIZE <= data.len() {
-    let Ok(record_type) = read_u32(data, pos) else {
+    let Ok(record) = EmfRecordRef::from_prefix(&data[pos..], pos) else {
       break;
     };
-    let Ok(record_size) = read_u32(data, pos + 4) else {
-      break;
-    };
-    let record_size = record_size as usize;
-    if record_size < EMF_RECORD_HEADER_SIZE || pos + record_size > data.len() {
-      break;
-    }
+    let record_type = record.record_type;
+    let record_size = EMF_RECORD_HEADER_SIZE + record.data.len();
 
     requires_raster_backdrop |=
       emf_record_uses_destination_raster(data, pos, record_type, record_size);
 
     match record_type {
-      EMR_COMMENT if emf_comment_is_emf_plus(data, pos, record_size) => emf_plus = true,
+      EMR_COMMENT if record.emf_plus_payload().is_some() => emf_plus = true,
       EMR_SET_WINDOW_ORG_EX if record_size >= 16 => {
         state.window_org_x = read_i32(data, pos + 8).unwrap_or(state.window_org_x);
         state.window_org_y = read_i32(data, pos + 12).unwrap_or(state.window_org_y);
@@ -1750,7 +1745,7 @@ fn extract_emf_text_runs(data: &[u8], options: RenderOptions) -> Vec<MetafileTex
           window: [state.window_ext_x, state.window_ext_y],
           viewport: [state.viewport_ext_x, state.viewport_ext_y],
         }
-        .record(data, pos, record_type, record_size);
+        .record_payload(data, record_type, record.data);
         state.map_mode = extents.mode;
         [state.window_ext_x, state.window_ext_y] = extents.window;
         [state.viewport_ext_x, state.viewport_ext_y] = extents.viewport;
@@ -2179,16 +2174,11 @@ fn extract_emf_solid_rects(data: &[u8]) -> Vec<MetafileSolidRect> {
   };
   let mut rects = Vec::new();
   while pos + EMF_RECORD_HEADER_SIZE <= data.len() {
-    let Ok(record_type) = read_u32(data, pos) else {
+    let Ok(record) = EmfRecordRef::from_prefix(&data[pos..], pos) else {
       break;
     };
-    let Ok(record_size) = read_u32(data, pos + 4) else {
-      break;
-    };
-    let record_size = record_size as usize;
-    if record_size < EMF_RECORD_HEADER_SIZE || pos + record_size > data.len() {
-      break;
-    }
+    let record_type = record.record_type;
+    let record_size = EMF_RECORD_HEADER_SIZE + record.data.len();
 
     match record_type {
       EMR_SET_WINDOW_ORG_EX if record_size >= 16 => {
@@ -2205,7 +2195,7 @@ fn extract_emf_solid_rects(data: &[u8]) -> Vec<MetafileSolidRect> {
           window: [state.window_ext_x, state.window_ext_y],
           viewport: [state.viewport_ext_x, state.viewport_ext_y],
         }
-        .record(data, pos, record_type, record_size);
+        .record_payload(data, record_type, record.data);
         state.map_mode = extents.mode;
         [state.window_ext_x, state.window_ext_y] = extents.window;
         [state.viewport_ext_x, state.viewport_ext_y] = extents.viewport;
@@ -3675,17 +3665,10 @@ fn decode_emf_as_raster(
   let mut needs_vector_replay = false;
 
   while pos + EMF_RECORD_HEADER_SIZE <= data.len() {
-    let record_type = read_u32(data, pos)?;
-    let record_size = read_u32(data, pos + 4)? as usize;
-    if record_size < EMF_RECORD_HEADER_SIZE || pos + record_size > data.len() {
-      return Err(format!(
-        "invalid EMF record at offset {pos}: type=0x{record_type:08x} size={record_size}"
-      ));
-    }
-    content.observe(EmfRecordRef {
-      record_type,
-      data: &data[pos + EMF_RECORD_HEADER_SIZE..pos + record_size],
-    });
+    let record = EmfRecordRef::from_prefix(&data[pos..], pos).map_err(|err| err.to_string())?;
+    let record_type = record.record_type;
+    let record_size = EMF_RECORD_HEADER_SIZE + record.data.len();
+    content.observe(record);
     if matches!(
       record_type,
       EMR_BIT_BLT | EMR_STRETCH_BLT | EMR_SET_DIBITS_TO_DEVICE | EMR_STRETCH_DIBITS
@@ -9471,15 +9454,10 @@ fn rasterize_emf(
   let mut emf_device_context = None;
 
   while pos + EMF_RECORD_HEADER_SIZE <= data.len() {
-    let record_type = read_u32(data, pos)?;
-    let record_size = read_u32(data, pos + 4)? as usize;
-    if record_size < EMF_RECORD_HEADER_SIZE || pos + record_size > data.len() {
-      return Err(format!(
-        "invalid EMF record at offset {pos}: type=0x{record_type:08x} size={record_size}"
-      ));
-    }
-    let is_emf_plus_comment =
-      record_type == EMR_COMMENT && emf_comment_is_emf_plus(data, pos, record_size);
+    let record = EmfRecordRef::from_prefix(&data[pos..], pos).map_err(|err| err.to_string())?;
+    let record_type = record.record_type;
+    let record_size = EMF_RECORD_HEADER_SIZE + record.data.len();
+    let is_emf_plus_comment = record.emf_plus_payload().is_some();
     if is_emf_plus_comment && let Some(bridge) = emf_device_context.take() {
       // The next EMF+ record ends the GetDC interval. Restore the EMF+
       // graphics state before consuming that record.
@@ -9499,20 +9477,15 @@ fn rasterize_emf(
       pos += record_size;
       continue;
     }
-    if record_type == crate::emf::EmfRecordType::BeginPath.raw()
+    if record_type == EmfRecordType::BeginPath.raw()
       && classic_path::is_fill_bracket(data, pos + record_size)
     {
       fill_bracket = Some(classic_path::PathBracket::default());
     }
     if let Some(bracket) = &mut fill_bracket
-      && !crate::emf::EmfRecordType::from_raw(record_type).is_some_and(classic_path::is_state)
+      && !EmfRecordType::from_raw(record_type).is_some_and(classic_path::is_state)
     {
-      let record = crate::emf::EmfRecordRef {
-        record_type,
-        data: &data[pos + 8..pos + record_size],
-      }
-      .parse_data()
-      .map_err(|e| e.to_string())?;
+      let record = record.parse_data().map_err(|e| e.to_string())?;
       let mut current = state.current_pos;
       let action = bracket.record(&record, &mut current, |p| {
         let (x, y) = state.map_gdi_fill_point(p);
@@ -9535,7 +9508,7 @@ fn rasterize_emf(
     let mut consumed_following_record_size = 0usize;
 
     match record_type {
-      kind if kind == crate::emf::EmfRecordType::SetPolyfillMode.raw() && record_size >= 12 => {
+      kind if kind == EmfRecordType::SetPolyfillMode.raw() && record_size >= 12 => {
         match read_u32(data, pos + 8)? {
           1 => state.path_fill_rule = Fill::EvenOdd,
           2 => state.path_fill_rule = Fill::NonZero,
@@ -9556,7 +9529,7 @@ fn rasterize_emf(
           window: [state.window_ext_x, state.window_ext_y],
           viewport: [state.viewport_ext_x, state.viewport_ext_y],
         }
-        .record(data, pos, record_type, record_size);
+        .record_payload(data, record_type, record.data);
         state.map_mode = extents.mode;
         [state.window_ext_x, state.window_ext_y] = extents.window;
         [state.viewport_ext_x, state.viewport_ext_y] = extents.viewport;
@@ -9976,7 +9949,7 @@ fn rasterize_emf(
           }
         }
       }
-      EMR_ALPHA_BLEND => replay_emf_alpha_blend(data, pos, record_size, &mut state)?,
+      EMR_ALPHA_BLEND => replay_emf_alpha_blend(record, &mut state)?,
       EMR_COMMENT if record_size >= 16 => {
         if let Some(control) = process_emf_plus_comment(data, pos, record_size, &mut state)? {
           emf_plus_playback |= control.header;
@@ -10011,25 +9984,15 @@ fn rasterize_emf(
   })
 }
 
-fn emf_comment_is_emf_plus(data: &[u8], record_offset: usize, record_size: usize) -> bool {
-  record_size >= 16
-    && read_u32(data, record_offset + 8).is_ok_and(|data_size| data_size >= 4)
-    && read_u32(data, record_offset + 12).is_ok_and(|identifier| identifier == EMR_COMMENT_EMFPLUS)
-}
-
 fn emf_contains_emf_plus(data: &[u8]) -> Result<bool, String> {
   let Some(mut pos) = emf_header_record_size(data) else {
     return Ok(false);
   };
   while pos + EMF_RECORD_HEADER_SIZE <= data.len() {
-    let record_type = read_u32(data, pos)?;
-    let record_size = read_u32(data, pos + 4)? as usize;
-    if record_size < EMF_RECORD_HEADER_SIZE || pos + record_size > data.len() {
-      return Err(format!(
-        "invalid EMF record at offset {pos}: type=0x{record_type:08x} size={record_size}"
-      ));
-    }
-    if record_type == EMR_COMMENT && emf_comment_is_emf_plus(data, pos, record_size) {
+    let record = EmfRecordRef::from_prefix(&data[pos..], pos).map_err(|err| err.to_string())?;
+    let record_type = record.record_type;
+    let record_size = EMF_RECORD_HEADER_SIZE + record.data.len();
+    if record.emf_plus_payload().is_some() {
       return Ok(true);
     }
     pos += record_size;
@@ -10041,21 +10004,9 @@ fn emf_contains_emf_plus(data: &[u8]) -> Result<bool, String> {
 }
 
 fn replay_emf_alpha_blend(
-  data: &[u8],
-  record_offset: usize,
-  record_size: usize,
+  record: EmfRecordRef<'_>,
   state: &mut EmfVectorState,
 ) -> Result<(), String> {
-  let record_end = record_offset
-    .checked_add(record_size)
-    .ok_or_else(|| "EMR_ALPHABLEND range overflows".to_string())?;
-  let payload = data
-    .get(record_offset + EMF_RECORD_HEADER_SIZE..record_end)
-    .ok_or_else(|| "EMR_ALPHABLEND points outside the metafile".to_string())?;
-  let record = EmfRecordRef {
-    record_type: EMR_ALPHA_BLEND,
-    data: payload,
-  };
   let EmfRecordData::AlphaBlend(value) = record.parse_data().map_err(|error| error.to_string())?
   else {
     return Ok(());
@@ -10382,13 +10333,10 @@ fn emf_uses_binary_coverage_surface(data: &[u8]) -> Result<bool, String> {
     return Ok(false);
   };
   while record_offset + EMF_RECORD_HEADER_SIZE <= data.len() {
-    let record_type = read_u32(data, record_offset)?;
-    let record_size = read_u32(data, record_offset + 4)? as usize;
-    if record_size < EMF_RECORD_HEADER_SIZE || record_offset + record_size > data.len() {
-      return Err(format!(
-        "invalid EMF record at offset {record_offset}: type=0x{record_type:08x} size={record_size}"
-      ));
-    }
+    let record = EmfRecordRef::from_prefix(&data[record_offset..], record_offset)
+      .map_err(|err| err.to_string())?;
+    let record_type = record.record_type;
+    let record_size = EMF_RECORD_HEADER_SIZE + record.data.len();
     if decode_emf_masked_blt_pair(data, record_offset, record_type, record_size)?.is_some() {
       return Ok(true);
     }
@@ -13584,17 +13532,21 @@ fn emf_plus_pixel_bitmap(
     };
     let src = &pixels[src_row * stride..src_row * stride + stride];
     let dest = &mut rgb[row * width * RGB_BYTES_PER_PIXEL..(row + 1) * width * RGB_BYTES_PER_PIXEL];
-    for col in 0..width {
-      let src_pixel = &src[col * bytes_per_pixel..col * bytes_per_pixel + bytes_per_pixel];
-      let dest_pixel =
-        &mut dest[col * RGB_BYTES_PER_PIXEL..col * RGB_BYTES_PER_PIXEL + RGB_BYTES_PER_PIXEL];
-      dest_pixel[0] = src_pixel[2];
-      dest_pixel[1] = src_pixel[1];
-      dest_pixel[2] = src_pixel[0];
+    if bytes_per_pixel == 3 {
+      bgr::to_rgb::<3>(src, dest);
+    } else {
+      bgr::to_rgb::<4>(src, dest);
       if let Some(alpha) = &mut source_alpha {
-        alpha.push(src_pixel[3]);
-        if !premultiplied {
-          premultiply_pixel(dest_pixel, src_pixel[3]);
+        for (pixel, color) in src
+          .as_chunks::<4>()
+          .0
+          .iter()
+          .zip(dest.as_chunks_mut::<3>().0)
+        {
+          alpha.push(pixel[3]);
+          if !premultiplied {
+            premultiply_pixel(color, pixel[3]);
+          }
         }
       }
     }
@@ -14239,28 +14191,8 @@ fn dib_rgb_bits_to_rgb(
           write_palette_pixel(dest, col, &palette, index as usize);
         }
       }
-      24 => {
-        for col in 0..width {
-          let src_pixel =
-            &src[col * RGB_BYTES_PER_PIXEL..col * RGB_BYTES_PER_PIXEL + RGB_BYTES_PER_PIXEL];
-          let dest_pixel =
-            &mut dest[col * RGB_BYTES_PER_PIXEL..col * RGB_BYTES_PER_PIXEL + RGB_BYTES_PER_PIXEL];
-          dest_pixel[0] = src_pixel[2];
-          dest_pixel[1] = src_pixel[1];
-          dest_pixel[2] = src_pixel[0];
-        }
-      }
-      32 => {
-        for col in 0..width {
-          let src_pixel =
-            &src[col * BGRA_BYTES_PER_PIXEL..col * BGRA_BYTES_PER_PIXEL + BGRA_BYTES_PER_PIXEL];
-          let dest_pixel =
-            &mut dest[col * RGB_BYTES_PER_PIXEL..col * RGB_BYTES_PER_PIXEL + RGB_BYTES_PER_PIXEL];
-          dest_pixel[0] = src_pixel[2];
-          dest_pixel[1] = src_pixel[1];
-          dest_pixel[2] = src_pixel[0];
-        }
-      }
+      24 => bgr::to_rgb::<3>(src, dest),
+      32 => bgr::to_rgb::<4>(src, dest),
       other => return Err(format!("unsupported BI_RGB bit depth: {other}")),
     }
   }
@@ -16765,10 +16697,7 @@ mod tests {
       record.data[56..60].copy_from_slice(&background.to_le_bytes());
       record.data[60..64].copy_from_slice(&background.to_le_bytes());
       vec![
-        EmfRecord::new(
-          crate::emf::EmfRecordType::SetBkMode.raw(),
-          1u32.to_le_bytes().to_vec(),
-        ),
+        EmfRecord::new(EmfRecordType::SetBkMode.raw(), 1u32.to_le_bytes().to_vec()),
         set_map_mode_record(EmrMapMode::Anisotropic),
         extent_record(super::EMR_SET_WINDOW_EXT_EX, 100, 100),
         extent_record(super::EMR_SET_VIEWPORT_EXT_EX, 10, 10),
@@ -17286,10 +17215,7 @@ mod tests {
       let mut prefix = vec![
         arial_font_record(),
         select_object_record(1),
-        EmfRecord::new(
-          crate::emf::EmfRecordType::SetBkMode.raw(),
-          1u32.to_le_bytes().to_vec(),
-        ),
+        EmfRecord::new(EmfRecordType::SetBkMode.raw(), 1u32.to_le_bytes().to_vec()),
         set_text_align_record(WmfTextAlignmentModeFlags::UPDATE_CP),
         move_to_ex_record(10, 20),
       ];

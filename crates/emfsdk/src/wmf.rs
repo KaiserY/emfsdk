@@ -163,7 +163,7 @@ bitflags! {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SdkEnum)]
-#[sdk(repr = "u16")]
+#[sdk(repr = "u16", variants)]
 pub enum WmfRecordFunction {
   Eof = 0x0000,
   SaveDc = 0x001E,
@@ -788,7 +788,7 @@ pub enum WmfMapMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, SdkEnum)]
-#[sdk(repr = "u16")]
+#[sdk(repr = "u16", variants)]
 pub enum WmfMetafileEscape {
   NewFrame = 0x0001,
   AbortDoc = 0x0002,
@@ -1207,6 +1207,15 @@ impl WmfMetafile {
   }
 
   pub fn validate_header_metrics(&self) -> Result<()> {
+    validate_wmf_header(&self.header)?;
+    if self.records.split_last().is_none_or(|(end, body)| {
+      end.function != META_EOF || body.iter().any(|record| record.function == META_EOF)
+    }) {
+      return Err(Error::invalid(
+        0,
+        "META_EOF must occur once as the final record",
+      ));
+    }
     let file_size_words = self.computed_file_size_words()?;
     if self.header.file_size_words != file_size_words {
       return Err(Error::invalid(
@@ -1798,7 +1807,7 @@ impl<'a> WmfRecordData<'a> {
         Self::ExtTextOut(WmfExtTextOutRecord::read_data(data)?)
       }
       Some(WmfRecordFunction::Escape) => Self::Escape(WmfEscapeRecord::read_data(data)?),
-      _ => Self::Unknown(record),
+      None => Self::Unknown(record),
     })
   }
 
@@ -2013,10 +2022,10 @@ impl WmfU16Record {
   }
 
   fn write_data(&self) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut writer = Writer::new(Vec::new());
     writer.write_u16(self.value)?;
     writer.write_all(&self.reserved)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 
   pub fn text_alignment_flags(&self) -> WmfTextAlignmentModeFlags {
@@ -2187,14 +2196,12 @@ impl WmfFloodFillRecord {
   }
 
   fn write_data(&self) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
-      8 + self.trailing_data.len(),
-    )));
+    let mut writer = Writer::new(Vec::with_capacity(8 + self.trailing_data.len()));
     self.color.write_to(&mut writer)?;
     writer.write_i16(self.y_start)?;
     writer.write_i16(self.x_start)?;
     writer.write_all(&self.trailing_data)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -2363,7 +2370,7 @@ impl WmfBitBltRecord {
       WmfBitmap16Target::NoSource { .. } => Some(18),
     }
     .ok_or_else(|| Error::invalid(0, "META_BITBLT serialized size overflows"))?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(capacity)));
+    let mut writer = Writer::new(Vec::with_capacity(capacity));
     writer.write_u32(self.raster_operation)?;
     writer.write_i16(self.y_src)?;
     writer.write_i16(self.x_src)?;
@@ -2377,7 +2384,7 @@ impl WmfBitBltRecord {
     if let WmfBitmap16Target::Source(target) = &self.target {
       writer.write_all(target)?;
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -2429,7 +2436,7 @@ impl WmfDibBitBltRecord {
       WmfDibTarget::NoSource { .. } => Some(18),
     }
     .ok_or_else(|| Error::invalid(0, "META_DIBBITBLT serialized size overflows"))?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(capacity)));
+    let mut writer = Writer::new(Vec::with_capacity(capacity));
     writer.write_u32(self.raster_operation)?;
     writer.write_i16(self.y_src)?;
     writer.write_i16(self.x_src)?;
@@ -2443,7 +2450,7 @@ impl WmfDibBitBltRecord {
     if let WmfDibTarget::Source(target) = &self.target {
       writer.write_all(target)?;
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -2516,7 +2523,7 @@ impl WmfStretchBltRecord {
       WmfBitmap16Target::NoSource { .. } => Some(22),
     }
     .ok_or_else(|| Error::invalid(0, "META_STRETCHBLT serialized size overflows"))?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(capacity)));
+    let mut writer = Writer::new(Vec::with_capacity(capacity));
     writer.write_u32(self.raster_operation)?;
     writer.write_i16(self.src_height)?;
     writer.write_i16(self.src_width)?;
@@ -2532,7 +2539,7 @@ impl WmfStretchBltRecord {
     if let WmfBitmap16Target::Source(target) = &self.target {
       writer.write_all(target)?;
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -2588,7 +2595,7 @@ impl WmfDibStretchBltRecord {
       WmfDibTarget::NoSource { .. } => Some(22),
     }
     .ok_or_else(|| Error::invalid(0, "META_DIBSTRETCHBLT serialized size overflows"))?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(capacity)));
+    let mut writer = Writer::new(Vec::with_capacity(capacity));
     writer.write_u32(self.raster_operation)?;
     writer.write_i16(self.src_height)?;
     writer.write_i16(self.src_width)?;
@@ -2604,7 +2611,7 @@ impl WmfDibStretchBltRecord {
     if let WmfDibTarget::Source(target) = &self.target {
       writer.write_all(target)?;
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -2649,7 +2656,7 @@ impl WmfSetDibToDevRecord {
     let capacity = 18usize
       .checked_add(self.dib.len())
       .ok_or_else(|| Error::invalid(0, "META_SETDIBTODEV serialized size overflows"))?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(capacity)));
+    let mut writer = Writer::new(Vec::with_capacity(capacity));
     writer.write_u16(self.color_usage)?;
     writer.write_u16(self.scan_count)?;
     writer.write_u16(self.start_scan)?;
@@ -2660,7 +2667,7 @@ impl WmfSetDibToDevRecord {
     writer.write_u16(self.y_dest)?;
     writer.write_u16(self.x_dest)?;
     writer.write_all(&self.dib)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 
   pub fn color_usage_kind(&self) -> Option<DibColorUsage> {
@@ -2734,7 +2741,7 @@ impl WmfStretchDibRecord {
     let capacity = 22usize
       .checked_add(self.dib.len())
       .ok_or_else(|| Error::invalid(0, "META_STRETCHDIB serialized size overflows"))?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(capacity)));
+    let mut writer = Writer::new(Vec::with_capacity(capacity));
     writer.write_u32(self.raster_operation)?;
     writer.write_u16(self.color_usage)?;
     writer.write_i16(self.src_height)?;
@@ -2746,7 +2753,7 @@ impl WmfStretchDibRecord {
     writer.write_i16(self.y_dest)?;
     writer.write_i16(self.x_dest)?;
     writer.write_all(&self.dib)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 
   pub fn color_usage_kind(&self) -> Option<DibColorUsage> {
@@ -2810,12 +2817,12 @@ impl WmfPolyPointsRecord {
     if self.points.len() > i16::MAX as usize {
       return Err(Error::invalid(0, format!("{name} has too many points")));
     }
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut writer = Writer::new(Vec::new());
     writer.write_i16(self.points.len() as i16)?;
     for point in &self.points {
       point.write_to(&mut writer)?;
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -2881,7 +2888,7 @@ impl WmfPolyPolygonRecord {
         "META_POLYPOLYGON point count does not match points",
       ));
     }
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut writer = Writer::new(Vec::new());
     writer.write_u16(self.points_per_polygon.len() as u16)?;
     for count in &self.points_per_polygon {
       writer.write_u16(*count)?;
@@ -2889,7 +2896,7 @@ impl WmfPolyPolygonRecord {
     for point in &self.points {
       point.write_to(&mut writer)?;
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -2965,12 +2972,10 @@ impl WmfCreatePenIndirectRecord {
 
   fn write_data(&self) -> Result<Vec<u8>> {
     validate_wmf_pen_object(&self.pen)?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
-      10 + self.trailing_data.len(),
-    )));
+    let mut writer = Writer::new(Vec::with_capacity(10 + self.trailing_data.len()));
     self.pen.write_to(&mut writer)?;
     writer.write_all(&self.trailing_data)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -3106,9 +3111,9 @@ impl WmfFontObject {
 
   fn write_data(&self) -> Result<Vec<u8>> {
     validate_wmf_font_object(self)?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(
+    let mut writer = Writer::new(Vec::with_capacity(
       Self::FIXED_SIZE + usize::from(self.face_name_bytes),
-    )));
+    ));
     writer.write_i16(self.height)?;
     writer.write_i16(self.width)?;
     writer.write_i16(self.escapement)?;
@@ -3123,7 +3128,7 @@ impl WmfFontObject {
     writer.write_u8(self.quality)?;
     writer.write_u8(self.pitch_and_family)?;
     writer.write_all(&self.face_name[..usize::from(self.face_name_bytes)])?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 
   pub fn char_set_kind(&self) -> Option<WmfCharacterSet> {
@@ -3230,13 +3235,13 @@ impl WmfPaletteObject {
     if self.entries.len() > u16::MAX as usize {
       return Err(Error::invalid(0, format!("{name} has too many entries")));
     }
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut writer = Writer::new(Vec::new());
     writer.write_u16(self.start)?;
     writer.write_u16(self.entries.len() as u16)?;
     for entry in &self.entries {
       entry.write_to(&mut writer)?;
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -3304,10 +3309,10 @@ impl WmfBitmap16 {
     let capacity = 10usize
       .checked_add(self.bits.len())
       .ok_or_else(|| Error::invalid(0, "Bitmap16 serialized size overflows"))?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(capacity)));
+    let mut writer = Writer::new(Vec::with_capacity(capacity));
     self.header.write_to(&mut writer)?;
     writer.write_all(&self.bits)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -3347,12 +3352,12 @@ impl WmfCreatePatternBrushRecord {
     let capacity = 32usize
       .checked_add(self.pattern.len())
       .ok_or_else(|| Error::invalid(0, "META_CREATEPATTERNBRUSH size overflows"))?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(capacity)));
+    let mut writer = Writer::new(Vec::with_capacity(capacity));
     self.bitmap.write_to(&mut writer)?;
     writer.write_u32(self.ignored_bits)?;
     writer.write_all(&self.reserved)?;
     writer.write_all(&self.pattern)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 
   pub fn bitmap16(&self) -> Result<WmfBitmap16> {
@@ -3397,11 +3402,11 @@ impl WmfDibCreatePatternBrushRecord {
     let capacity = 4usize
       .checked_add(self.target.len())
       .ok_or_else(|| Error::invalid(0, "META_DIBCREATEPATTERNBRUSH size overflows"))?;
-    let mut writer = Writer::new(Cursor::new(Vec::with_capacity(capacity)));
+    let mut writer = Writer::new(Vec::with_capacity(capacity));
     writer.write_u16(self.style)?;
     writer.write_u16(self.color_usage)?;
     writer.write_all(&self.target)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 
   pub fn color_usage_kind(&self) -> Option<DibColorUsage> {
@@ -3647,13 +3652,13 @@ impl WmfTextOutRecord {
         "META_TEXTOUT string field must be WORD aligned",
       ));
     }
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut writer = Writer::new(Vec::new());
     writer.write_i16(self.string.len() as i16)?;
     writer.write_all(&self.string)?;
     writer.write_all(&self.string_padding)?;
     writer.write_i16(self.y_start)?;
     writer.write_i16(self.x_start)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -3759,7 +3764,7 @@ impl WmfExtTextOutRecord {
 
   fn write_data(&self) -> Result<Vec<u8>> {
     validate_wmf_ext_text_out_record(self)?;
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut writer = Writer::new(Vec::new());
     writer.write_i16(self.y)?;
     writer.write_i16(self.x)?;
     writer.write_i16(self.string_length)?;
@@ -3773,7 +3778,7 @@ impl WmfExtTextOutRecord {
       writer.write_i16(*dx)?;
     }
     writer.write_all(&self.trailing_data)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -4212,7 +4217,7 @@ impl WmfEscapeData<'_> {
   }
 
   fn to_escape_data(&self) -> Result<Vec<u8>> {
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut writer = Writer::new(Vec::new());
     match self {
       Self::NoData { .. } => {}
       Self::EnhancedMetafile {
@@ -4350,7 +4355,7 @@ impl WmfEscapeData<'_> {
       }
       Self::Raw { data, .. } => writer.write_all(data)?,
     }
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 }
 
@@ -4402,12 +4407,12 @@ impl WmfEscapeRecord {
     if self.escape_data.len() > u16::MAX as usize {
       return Err(Error::invalid(0, "META_ESCAPE data is too large"));
     }
-    let mut writer = Writer::new(Cursor::new(Vec::new()));
+    let mut writer = Writer::new(Vec::new());
     writer.write_u16(self.escape_function)?;
     writer.write_u16(self.escape_data.len() as u16)?;
     writer.write_all(&self.escape_data)?;
     writer.write_all(&self.padding)?;
-    Ok(writer.into_inner().into_inner())
+    Ok(writer.into_inner())
   }
 
   pub fn escape_kind(&self) -> Option<WmfMetafileEscape> {
@@ -5847,12 +5852,9 @@ fn object_record<T: SdkWrite + SdkSize>(
 ) -> Result<WmfRecord> {
   let capacity = usize::try_from(value.sdk_size())
     .map_err(|_| Error::invalid(0, "WMF object size overflows usize"))?;
-  let mut writer = Writer::new(Cursor::new(Vec::with_capacity(capacity)));
+  let mut writer = Writer::new(Vec::with_capacity(capacity));
   value.write_to(&mut writer)?;
-  Ok(WmfRecord::new(
-    function.raw(),
-    writer.into_inner().into_inner(),
-  ))
+  Ok(WmfRecord::new(function.raw(), writer.into_inner()))
 }
 
 fn u16_record(function: WmfRecordFunction, value: &WmfU16Record) -> Result<WmfRecord> {
@@ -5986,78 +5988,21 @@ fn has_bitmap_source_parts(function: u16, data_len: usize) -> Result<bool> {
 }
 
 fn normalized_wmf_record_function(function: u16) -> Option<WmfRecordFunction> {
-  WmfRecordFunction::from_raw(function).or(match function & 0x00FF {
-    0x00 => Some(WmfRecordFunction::Eof),
-    0x01 => Some(WmfRecordFunction::SetBkColor),
-    0x02 => Some(WmfRecordFunction::SetBkMode),
-    0x03 => Some(WmfRecordFunction::SetMapMode),
-    0x04 => Some(WmfRecordFunction::SetRop2),
-    0x05 => Some(WmfRecordFunction::SetRelabs),
-    0x06 => Some(WmfRecordFunction::SetPolyFillMode),
-    0x07 => Some(WmfRecordFunction::SetStretchBltMode),
-    0x08 => Some(WmfRecordFunction::SetTextCharExtra),
-    0x09 => Some(WmfRecordFunction::SetTextColor),
-    0x0A => Some(WmfRecordFunction::SetTextJustification),
-    0x0B => Some(WmfRecordFunction::SetWindowOrg),
-    0x0C => Some(WmfRecordFunction::SetWindowExt),
-    0x0D => Some(WmfRecordFunction::SetViewportOrg),
-    0x0E => Some(WmfRecordFunction::SetViewportExt),
-    0x0F => Some(WmfRecordFunction::OffsetWindowOrg),
-    0x10 => Some(WmfRecordFunction::ScaleWindowExt),
-    0x11 => Some(WmfRecordFunction::OffsetViewportOrg),
-    0x12 => Some(WmfRecordFunction::ScaleViewportExt),
-    0x13 => Some(WmfRecordFunction::LineTo),
-    0x14 => Some(WmfRecordFunction::MoveTo),
-    0x15 => Some(WmfRecordFunction::ExcludeClipRect),
-    0x16 => Some(WmfRecordFunction::IntersectClipRect),
-    0x17 => Some(WmfRecordFunction::Arc),
-    0x18 => Some(WmfRecordFunction::Ellipse),
-    0x19 => Some(WmfRecordFunction::FloodFill),
-    0x1A => Some(WmfRecordFunction::Pie),
-    0x1B => Some(WmfRecordFunction::Rectangle),
-    0x1C => Some(WmfRecordFunction::RoundRect),
-    0x1D => Some(WmfRecordFunction::PatBlt),
-    0x1E => Some(WmfRecordFunction::SaveDc),
-    0x20 => Some(WmfRecordFunction::OffsetClipRgn),
-    0x21 => Some(WmfRecordFunction::TextOut),
-    0x22 => Some(WmfRecordFunction::BitBlt),
-    0x23 => Some(WmfRecordFunction::StretchBlt),
-    0x24 => Some(WmfRecordFunction::Polygon),
-    0x25 => Some(WmfRecordFunction::Polyline),
-    0x26 => Some(WmfRecordFunction::Escape),
-    0x27 => Some(WmfRecordFunction::RestoreDc),
-    0x28 => Some(WmfRecordFunction::FillRegion),
-    0x29 => Some(WmfRecordFunction::FrameRegion),
-    0x2A => Some(WmfRecordFunction::InvertRegion),
-    0x2B => Some(WmfRecordFunction::PaintRegion),
-    0x2C => Some(WmfRecordFunction::SelectClipRegion),
-    0x2D => Some(WmfRecordFunction::SelectObject),
-    0x2E => Some(WmfRecordFunction::SetTextAlign),
-    0x30 => Some(WmfRecordFunction::Chord),
-    0x31 => Some(WmfRecordFunction::SetMapperFlags),
-    0x32 => Some(WmfRecordFunction::ExtTextOut),
-    0x33 => Some(WmfRecordFunction::SetDibToDev),
-    0x34 => Some(WmfRecordFunction::SelectPalette),
-    0x35 => Some(WmfRecordFunction::RealizePalette),
-    0x36 => Some(WmfRecordFunction::AnimatePalette),
-    0x37 => Some(WmfRecordFunction::SetPalEntries),
-    0x38 => Some(WmfRecordFunction::PolyPolygon),
-    0x39 => Some(WmfRecordFunction::ResizePalette),
-    0x40 => Some(WmfRecordFunction::DibBitBlt),
-    0x41 => Some(WmfRecordFunction::DibStretchBlt),
-    0x42 => Some(WmfRecordFunction::DibCreatePatternBrush),
-    0x43 => Some(WmfRecordFunction::StretchDib),
-    0x48 => Some(WmfRecordFunction::ExtFloodFill),
-    0x49 => Some(WmfRecordFunction::SetLayout),
-    0xF0 => Some(WmfRecordFunction::DeleteObject),
-    0xF7 => Some(WmfRecordFunction::CreatePalette),
-    0xF9 => Some(WmfRecordFunction::CreatePatternBrush),
-    0xFA => Some(WmfRecordFunction::CreatePenIndirect),
-    0xFB => Some(WmfRecordFunction::CreateFontIndirect),
-    0xFC => Some(WmfRecordFunction::CreateBrushIndirect),
-    0xFF => Some(WmfRecordFunction::CreateRegion),
-    _ => None,
-  })
+  // MS-WMF 2.3: the low byte identifies the operation. Keep the original
+  // high byte for writing and check it separately where the layout uses it.
+  const BY_OPCODE: [Option<WmfRecordFunction>; 256] = {
+    let mut table = [None; 256];
+    let mut i = 0;
+    while i < WmfRecordFunction::VARIANTS.len() {
+      let kind = WmfRecordFunction::VARIANTS[i];
+      let opcode = kind as u8 as usize;
+      assert!(table[opcode].is_none(), "duplicate WMF opcode");
+      table[opcode] = Some(kind);
+      i += 1;
+    }
+    table
+  };
+  BY_OPCODE[function as u8 as usize]
 }
 
 fn read_remaining<R: std::io::Read + std::io::Seek>(
